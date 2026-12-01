@@ -1,4 +1,6 @@
+import math
 from typing import Any, Dict, List, Optional, Tuple, Union
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,17 +9,42 @@ from trl import SFTTrainer
 from movie_lens_reranker.Callbacks import LayerDiagnosticsCallback
 
 
-class RankerEmbeddingProjector(nn.Linear):
-    """Linear projection layer mapping stage-2 ranker embeddings into the LLM hidden dimension."""
+class RankerEmbeddingProjector(nn.Module):
+    """
+    Projects Stage-2 ranker embeddings into the LLM hidden dimension with LayerNorm
+    and a learnable L2-norm scale initialized to match Qwen's native token embedding norm (~0.5).
+    """
 
-    def __init__(self, in_features: int, out_features: int):
-        super().__init__(in_features, out_features)
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        init_scale: float = 0.5,
+    ):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.linear = nn.Linear(self.in_features, self.out_features)
+        self.norm = nn.LayerNorm(self.out_features)
+        self.scale = nn.Parameter(torch.tensor(float(init_scale)))
+        self._inv_sqrt_d = 1.0 / math.sqrt(max(1, self.out_features))
+
+    @property
+    def weight(self) -> nn.Parameter:
+        """Exposes inner linear weight for gradient hooks and LayerDiagnosticsCallback."""
+        return self.linear.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # LayerNorm output has L2 norm ~ sqrt(out_features); dividing by sqrt(out_features)
+        # makes |self.scale| directly equal the projected vector L2 norm (~0.5 at init).
+        return self.norm(self.linear(x)) * (self.scale * self._inv_sqrt_d)
 
 
 class ListwiseSFTTrainer(SFTTrainer):
     """
     Custom SFTTrainer that:
-      1. Injects projected Stage-2 ranker embeddings into `<|vision_pad|>` token positions
+      1. Injects normalized Stage-2 ranker embeddings into `<|vision_pad|>` token positions
+         with optional tuneable modality dropout (`emb_dropout_prob`) to encourage text usage
       2. Aligns training with `composite_ndcg@K` via a Listwise Candidate Focal +
          Tier-Weighted (IPW) softmax loss at `pred_pos`
       3. Supports Option A Cross-Stage Score Distillation (`distill_alpha > 0`) using
@@ -41,6 +68,8 @@ class ListwiseSFTTrainer(SFTTrainer):
         distill_temperature: float = 2.0,
         eval_top_k: int = 5,
         eval_tier_weights: Tuple[float, float, float] = (0.28, 0.34, 0.38),
+        emb_dropout_prob: float = 0.0,
+        projector_init_scale: float = 0.5,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -59,7 +88,9 @@ class ListwiseSFTTrainer(SFTTrainer):
         self.distill_temperature = float(distill_temperature)
         self.eval_top_k = int(eval_top_k)
         self.eval_tier_weights = eval_tier_weights
-        
+        self.emb_dropout_prob = min(1.0, max(0.0, float(emb_dropout_prob)))
+        self.projector_init_scale = float(projector_init_scale)
+
         self._current_ranker_embs: Optional[torch.Tensor] = None
         self._current_input_ids: Optional[torch.Tensor] = None
         self._embed_hook_handle = None
@@ -145,20 +176,21 @@ class ListwiseSFTTrainer(SFTTrainer):
         return target
 
     _unwrap_base_model = _unwrap_model
-    
+
     def _init_projector_and_hook(self):
         unwrapped = self._unwrap_model(self.model)
         hidden_size = unwrapped.config.hidden_size
         device = next(unwrapped.parameters()).device
-        
-        projector = RankerEmbeddingProjector(self.ranker_emb_dim,
-            hidden_size).to(
-            device=device, dtype=torch.float32
-        )
-        
-        # Snapshot initial weights on CPU to measure ||W_t - W_0||_F (delta norm)
+
+        projector = RankerEmbeddingProjector(
+            self.ranker_emb_dim,
+            hidden_size,
+            init_scale=self.projector_init_scale,
+        ).to(device=device, dtype=torch.float32)
+
+        # Snapshot initial linear weights on CPU to measure ||W_t - W_0||_F (delta norm)
         self._projector_init_weight = projector.weight.detach().float().cpu().clone()
-        
+
         def _record_projector_grad_norm(grad: torch.Tensor):
             if grad is not None:
                 self._diag_accum["proj_grad_norm_sum"] += (
@@ -166,24 +198,24 @@ class ListwiseSFTTrainer(SFTTrainer):
                 )
                 self._diag_accum["proj_grad_steps"] += 1.0
             return None
-        
+
         projector.weight.register_hook(_record_projector_grad_norm)
-        
+
         # Register on the model BEFORE DDP wrapping so DDP synchronizes projector gradients
         unwrapped.ranker_emb_projector = projector
         self.ranker_emb_projector = projector
-        
+
         embed_tokens = unwrapped.get_input_embeddings()
-        
+
         def _inject_ranker_embs_hook(module, hook_inputs, output):
             if (
-                    not self.include_ranker_embeddings
-                    or self._current_ranker_embs is None
-                    or self._current_input_ids is None
-                    or self.emb_token_id is None
+                not self.include_ranker_embeddings
+                or self._current_ranker_embs is None
+                or self._current_input_ids is None
+                or self.emb_token_id is None
             ):
                 return output
-            
+
             input_ids = self._current_input_ids
             ranker_embs = self._current_ranker_embs.to(
                 device=output.device, dtype=torch.float32
@@ -194,12 +226,13 @@ class ListwiseSFTTrainer(SFTTrainer):
                 self.ranker_emb_projector,
             )
             proj_embs = proj_module(ranker_embs).to(dtype=output.dtype)
-            
+
             mask = input_ids == self.emb_token_id
             batch_size, n_slots, _ = proj_embs.shape
             out_cloned = output.clone()
-            
+
             if self.model.training:
+                # Measure pre-dropout norm so emb_norm_ratio reflects true projector scale
                 with torch.no_grad():
                     self._last_proj_emb_norm = float(
                         proj_embs.detach().float().norm(dim=-1).mean().item()
@@ -217,15 +250,24 @@ class ListwiseSFTTrainer(SFTTrainer):
                         self._last_text_emb_norm = float(
                             output.detach().float().norm(dim=-1).mean().item()
                         )
-            
+
+                # Per-query modality dropout: multiply by keep_mask (never skip proj_module)
+                # so DDP with find_unused_parameters=False always sees projector gradients.
+                if self.emb_dropout_prob > 0.0:
+                    keep_mask = (
+                        torch.rand((batch_size, 1, 1), device=proj_embs.device)
+                        >= self.emb_dropout_prob
+                    ).to(dtype=proj_embs.dtype)
+                    proj_embs = proj_embs * keep_mask
+
             for b in range(min(batch_size, out_cloned.size(0))):
                 positions = torch.nonzero(mask[b], as_tuple=False).squeeze(-1)
                 n_match = min(positions.numel(), n_slots)
                 if n_match > 0:
                     out_cloned[b, positions[:n_match]] = proj_embs[b, :n_match]
-            
+
             return out_cloned
-        
+
         self._embed_hook_handle = embed_tokens.register_forward_hook(
             _inject_ranker_embs_hook
         )
@@ -349,42 +391,34 @@ class ListwiseSFTTrainer(SFTTrainer):
 
                     if model.training:
                         with torch.no_grad():
-                            valid_logits = first_step_cand_logits[
-                                valid_cand_row]
+                            valid_logits = first_step_cand_logits[valid_cand_row]
                             valid_targets = target_cand_idx[valid_cand_row]
                             valid_log_probs = log_probs[valid_cand_row]
                             n_valid = int(valid_logits.size(0))
-                            
+
                             probs = valid_log_probs.exp()
                             entropy_sum = (
-                                -(probs * valid_log_probs).sum(
-                                    dim=-1).sum().item()
+                                -(probs * valid_log_probs).sum(dim=-1).sum().item()
                             )
                             std_sum = valid_logits.std(dim=-1).sum().item()
                             top1_sum = probs.max(dim=-1).values.sum().item()
-                            
+
                             # Exact per-sample NDCG@K, MRR@K, Recall@K, Precision@{1,K}
                             target_scores = valid_logits.gather(
                                 1, valid_targets.unsqueeze(1)
                             )
-                            ranks = (valid_logits > target_scores).sum(
-                                dim=-1) + 1
+                            ranks = (valid_logits > target_scores).sum(dim=-1) + 1
                             in_top_k = (ranks <= self.eval_top_k).float()
                             in_top_1 = (ranks == 1).float()
-                            sample_ndcg = in_top_k / torch.log2(
-                                ranks.float() + 1.0)
+                            sample_ndcg = in_top_k / torch.log2(ranks.float() + 1.0)
                             sample_mrr = in_top_k / ranks.float()
-                            
+
                             self._diag_accum["n_samples"] += n_valid
                             self._diag_accum["n_steps"] += 1
-                            self._diag_accum[
-                                "ndcg_sum"] += sample_ndcg.sum().item()
-                            self._diag_accum[
-                                "mrr_sum"] += sample_mrr.sum().item()
-                            self._diag_accum[
-                                "recall_sum"] += in_top_k.sum().item()
-                            self._diag_accum[
-                                "prec1_sum"] += in_top_1.sum().item()
+                            self._diag_accum["ndcg_sum"] += sample_ndcg.sum().item()
+                            self._diag_accum["mrr_sum"] += sample_mrr.sum().item()
+                            self._diag_accum["recall_sum"] += in_top_k.sum().item()
+                            self._diag_accum["prec1_sum"] += in_top_1.sum().item()
                             self._diag_accum["entropy_sum"] += entropy_sum
                             self._diag_accum["std_sum"] += std_sum
                             self._diag_accum["top1_sum"] += top1_sum
@@ -398,8 +432,8 @@ class ListwiseSFTTrainer(SFTTrainer):
                                 kd_loss.detach().float().item()
                             )
                             if (
-                                    self._last_proj_emb_norm is not None
-                                    and self._last_text_emb_norm is not None
+                                self._last_proj_emb_norm is not None
+                                and self._last_text_emb_norm is not None
                             ):
                                 self._diag_accum["proj_emb_norm_sum"] += (
                                     self._last_proj_emb_norm
@@ -410,27 +444,22 @@ class ListwiseSFTTrainer(SFTTrainer):
                                 self._diag_accum["emb_norm_steps"] += 1.0
                             self._last_proj_emb_norm = None
                             self._last_text_emb_norm = None
-                            
+
                             if pos_tier is not None:
-                                valid_tiers = \
-                                pos_tier.to(device=logits.device)[
+                                valid_tiers = pos_tier.to(device=logits.device)[
                                     valid_cand_row
                                 ]
                                 for t_id in (0, 1, 2):
                                     t_mask = valid_tiers == t_id
                                     t_cnt = int(t_mask.sum().item())
                                     if t_cnt > 0:
+                                        self._diag_accum[f"tier_{t_id}_cnt"] += t_cnt
                                         self._diag_accum[
-                                            f"tier_{t_id}_cnt"] += t_cnt
+                                            f"tier_{t_id}_ndcg_sum"
+                                        ] += sample_ndcg[t_mask].sum().item()
                                         self._diag_accum[
-                                            f"tier_{t_id}_ndcg_sum"] += (
-                                            sample_ndcg[t_mask].sum().item()
-                                        )
-                                        self._diag_accum[
-                                            f"tier_{t_id}_recall_sum"] += (
-                                            in_top_k[t_mask].sum().item()
-                                        )
-
+                                            f"tier_{t_id}_recall_sum"
+                                        ] += in_top_k[t_mask].sum().item()
 
                     if isinstance(outputs, dict):
                         outputs["loss"] = total_loss
@@ -438,7 +467,7 @@ class ListwiseSFTTrainer(SFTTrainer):
                     return (total_loss, outputs) if return_outputs else total_loss
 
         return (base_sft_loss, outputs) if return_outputs else base_sft_loss
-    
+
     def _reset_train_diagnostics_accum(self):
         self._diag_accum: Dict[str, float] = {
             "n_samples": 0.0,
@@ -468,14 +497,14 @@ class ListwiseSFTTrainer(SFTTrainer):
             "tier_2_ndcg_sum": 0.0,
             "tier_2_recall_sum": 0.0,
         }
-    
+
     def pop_epoch_train_diagnostics(self) -> Dict[str, float]:
         """Returns window-averaged `train_*` metrics matching `eval_*` keys plus projector diagnostics."""
         acc = self._diag_accum
         n_samples = max(1.0, acc["n_samples"])
         n_steps = max(1.0, acc["n_steps"])
         k = self.eval_top_k
-        
+
         tier_ndcgs: Dict[int, float] = {}
         tier_recalls: Dict[int, float] = {}
         weighted_sum = 0.0
@@ -492,7 +521,7 @@ class ListwiseSFTTrainer(SFTTrainer):
             else:
                 tier_ndcgs[t_id] = 0.0
                 tier_recalls[t_id] = 0.0
-        
+
         overall_ndcg = acc["ndcg_sum"] / n_samples
         overall_recall = acc["recall_sum"] / n_samples
         total_w = float(sum(self.eval_tier_weights))
@@ -500,7 +529,7 @@ class ListwiseSFTTrainer(SFTTrainer):
             composite_ndcg = weighted_sum * (total_w / active_w_sum)
         else:
             composite_ndcg = overall_ndcg * total_w
-        
+
         res: Dict[str, float] = {
             f"train_composite_ndcg@{k}": round(composite_ndcg, 5),
             f"train_ndcg@{k}": round(overall_ndcg, 5),
@@ -514,17 +543,15 @@ class ListwiseSFTTrainer(SFTTrainer):
             f"train_recall_head@{k}": round(tier_recalls[0], 5),
             f"train_recall_torso@{k}": round(tier_recalls[1], 5),
             f"train_recall_tail@{k}": round(tier_recalls[2], 5),
-            "train_cand_logit_entropy": round(acc["entropy_sum"] / n_samples,
-                5),
+            "train_cand_logit_entropy": round(acc["entropy_sum"] / n_samples, 5),
             "train_cand_logit_std": round(acc["std_sum"] / n_samples, 5),
             "train_cand_top1_prob": round(acc["top1_sum"] / n_samples, 5),
             "loss_sft_raw": round(acc["loss_sft_sum"] / n_steps, 5),
             "loss_listwise_raw": round(acc["loss_lw_sum"] / n_steps, 5),
             "loss_distill_raw": round(acc["loss_kd_sum"] / n_steps, 5),
         }
-        
-        if self.include_ranker_embeddings and hasattr(self,
-                "ranker_emb_projector"):
+
+        if self.include_ranker_embeddings and hasattr(self, "ranker_emb_projector"):
             proj_module = getattr(
                 self._unwrap_model(self.model),
                 "ranker_emb_projector",
@@ -533,13 +560,17 @@ class ListwiseSFTTrainer(SFTTrainer):
             if self._projector_init_weight is not None:
                 delta_norm = float(
                     (
-                            proj_module.weight.detach().float().cpu()
-                            - self._projector_init_weight
+                        proj_module.weight.detach().float().cpu()
+                        - self._projector_init_weight
                     )
                     .norm()
                     .item()
                 )
                 res["projector_delta_norm"] = round(delta_norm, 5)
+            if hasattr(proj_module, "scale"):
+                res["projector_scale"] = round(
+                    float(proj_module.scale.detach().float().item()), 5
+                )
             if acc["proj_grad_steps"] > 0:
                 res["projector_grad_norm"] = round(
                     acc["proj_grad_norm_sum"] / acc["proj_grad_steps"], 5
@@ -550,7 +581,6 @@ class ListwiseSFTTrainer(SFTTrainer):
                 res["projected_emb_norm"] = round(p_norm, 5)
                 res["text_token_emb_norm"] = round(t_norm, 5)
                 res["emb_norm_ratio"] = round(p_norm / max(1e-8, t_norm), 5)
-        
+
         self._reset_train_diagnostics_accum()
         return res
-    

@@ -1,0 +1,88 @@
+Some defintions:
+   - ablation
+     in ML, it's the systematic removal, disabling, or
+     replacement of a model component or layer or loss
+     term or feature in order to measure its causal
+     affect on overall performance.
+   - ECE
+       expected calibration error (ECE)
+       measures how well a model's predicted probabilities
+       match the ground truth likelihoods.
+       an ECE of 0 = perfectly calibrated model.
+       an ECE > 0 represents over or under confidence in
+       an increasingly mis-calibrated model.
+   - brier score
+     is the mse between predicted probabilities and actual
+     probabilities.
+     0 is perfect accuracy.
+     0.25 is equiv to predicting 50/50 for a coin flip
+          (0.5 - 1)^2 = 0.25
+     1.0 for binary or 2.0 for multi-class is the worst
+         possible score, 100% confident in wrong outcome.
+   - NLL
+     negative log liklihood
+   - top-1 prediction 
+       is the class with highest pred prob.
+   - top 1 confidence  
+       is the probability value of the class with the max prob
+   - top 1 accuracy (per bin)
+       is the fraction of samples in bin B_m where
+       top 1 predictino matches the true label
+   - causal slot bias metrics:
+       is whether a candidate position is favored over all others purely
+       due to position.
+       - slot_pred_rates:
+            vector of each slot's probability from frequency stats (totals to 1.0).
+            - an unbiased vector has 1/K for each slot where K is the number of slots.
+       - slot_pred_entropy:
+            shannon entropy of slot rates:
+            H = - sum_{i=1,K}(p_i * log(p_i))
+            - low values indicate collapse into a few slots
+            - unbiased value is log(K) which is the max possible.
+       - slot_pred_entropy_ratio:
+            H / log(K)
+            - unbiased values is 1.0
+       - slot_max_minus_min_rate:
+           is the spread between most and least predcited slots
+           - ideal value is 0.0
+       - slot_chi2_uniform:
+           is the Pearson chi-squared goodness-of-fit statistic
+           to compare the model's actual prediction counts per slot against
+           a  uniform distribution.
+           chi^2 = sum_{i-1,K}( ((O_i - E_i)^2)/E_i )
+           where K is the number of slots
+           O_i is the observed number of times the modelpredicted slot i.
+           N is the total number of examples.
+           E_i is the expected count if all predictions were uniform = N * (1/K)
+           - the ideal value is 0.0
+           - lookup the p-value using d.o.f. = K-1 and the chi^2.
+             a p-value less than 0.05 means we reject the hypothesis
+             that the results are unform random chance, hence we the bias is significant.
+       - first_half_pred_rate
+           total fraction of prediction assigned to first K/2 slots.
+       - second_half_pred_rate
+           total fraction of prediction assigned to last K/2 slots.
+       - second_minus_first_half_pred_rate
+           is an indicator of whether positional bias in first half or second half.
+           - a negative value shows the model favors earlier slots
+           - a positive value shwos the model favors later slots
+           - ideal value is 0
+       - first_half_top1_acc
+           for ground truth examples that have probabilities in the
+           first K/2 slots, their top1 accuracy
+           - ideal value matches overall accuracy
+       - second_half_top1_acc
+           for ground truth examples that have probabilities in the
+           last K/2 slots, their top1 accuracy
+           - ideal value matches overall acccuracy
+       - second_minus_first_half_top1_acc:
+           second_half_top1_acc $-$ first_half_top1_acc.
+           if there is a gap between early and late ground truth positives
+           then there is positional bias.
+
+   - LoRa adaptation
+        lora_update_norm_early
+        lora_update_norm_mid
+        lora_update_norm_late
+        lora_effective_rank_ratio
+   - PEFT adaptation

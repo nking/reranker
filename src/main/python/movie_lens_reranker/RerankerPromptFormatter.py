@@ -40,6 +40,18 @@ class RerankerPromptFormatter:
             top_k: int = 20,
             movie_offset: int = 0,
     ):
+        """
+
+        :param user_history: this is all of the users history, not just the positive
+        :param movies:
+        :param movie_tiers:
+        :param query_yaml:
+        :param passages_yaml:
+        :param emb_placeholder_token:
+        :param max_history:
+        :param top_k:
+        :param movie_offset:
+        """
         self.user_history = user_history
         self.movies = movies
         self.query_yaml = query_yaml

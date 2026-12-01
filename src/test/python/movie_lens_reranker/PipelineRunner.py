@@ -229,7 +229,7 @@ class PipelineRunner:
         )
 
         self.INCLUDE_RANKER_EMBEDDINGS = True
-        self.EMB_PLACEHOLDER_TOKEN = "<|vision_pad|>"
+        self.EMB_PLACEHOLDER_TOKEN = "<|vision_pad|>" #although this is in hyperparams file, it is fixed
         if self.USE_CUDA:
             cc_major, _ = torch.cuda.get_device_capability(0)
             self.DTYPE = torch.bfloat16 if cc_major >= 8 else torch.float16
@@ -924,8 +924,9 @@ class PipelineRunner:
             tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
             eval_top_k=self.EVAL_TOP_K,
             eval_tier_weights=self.TIER_WEIGHTS,
-            distill_alpha=0.15,
+            distill_alpha=0.05,
             distill_temperature=2.0,
+            emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.0)),
         )
 
         self.print_model_characteristics(
@@ -1099,6 +1100,8 @@ class PipelineRunner:
                     "weight_decay": trial.suggest_float(
                         "weight_decay", 0.0, 0.1
                     ),
+                    "emb_dropout_prob": trial.suggest_float("emb_dropout_prob",
+                        0.0, 0.35, step=0.05),
                 }
             else:
                 sampled_params = {}
@@ -1171,8 +1174,9 @@ class PipelineRunner:
                 tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
                 eval_top_k=self.EVAL_TOP_K,
                 eval_tier_weights=self.TIER_WEIGHTS,
-                distill_alpha=0.15,
+                distill_alpha=0.05,
                 distill_temperature=2.0,
+                emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.0)),
             )
 
             trainer.train()
@@ -2266,7 +2270,7 @@ class PipelineRunner:
             "num_catalog_users": self.NUM_CATALOG_USERS,
             "focal_gamma": 2.0,
             "listwise_loss_alpha": 0.50,
-            "distill_alpha": 0.15,
+            "distill_alpha": 0.05,
             "distill_temperature": 2.0,
             "tier_weights": list(self.TIER_WEIGHTS),
             "ipw_tier_loss_weights": list(self.IPW_TIER_LOSS_WEIGHTS),
@@ -2286,6 +2290,7 @@ class PipelineRunner:
             "ranker_emb_dim": self.RANKER_OUT_FEATURES,
             "max_seq_token_length": self.MAX_SEQ_TOKEN_LENGTH,
             "max_prompt_history": self.MAX_PROMPT_HISTORY,
+            "emb_placeholder_token" : self.EMB_PLACEHOLDER_TOKEN,
             "data_size": self.DataSize.name,
             "git_commit_hash": get_git_commit_hash(),
             "package_version": get_package_version(),

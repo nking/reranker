@@ -110,10 +110,16 @@ def get_train_val_test_liked_uris(data_size:DataSize=DataSize.TINY) -> Dict[str,
     return out
 
 def get_parquet(data_size:DataSize=DataSize.TINY, split=Split) -> str:
+    """
+    get the parquet file path.  the file containes the ratings enriched by watch history and negative sampling candidates.
+    :param data_size:
+    :param split:
+    :return:
+    """
     base_uri = get_data_dir()
     if data_size == DataSize.TINY3:
         base_uri = os.path.join(base_uri, "tiny3")
-    file_path = os.path.join(base_uri, f"reranker_{split.value}_parquet_q01_r01.parquet")
+    file_path = os.path.join(base_uri, f"reranker_{split.value}.parquet")
     return file_path
 
 def get_git_commit_hash() -> str :

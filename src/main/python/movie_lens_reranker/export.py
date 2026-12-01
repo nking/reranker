@@ -4,8 +4,9 @@ import os
 import shutil
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
 import numpy as np
 import onnx
 import torch
@@ -15,6 +16,7 @@ from onnxruntime.quantization import (
     CalibrationMethod,
     QuantFormat,
     QuantType,
+    quantize_dynamic,
     quantize_static,
 )
 from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
@@ -22,7 +24,10 @@ from peft import PeftModel
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from movie_lens_reranker.ListwiseSFTTrainer import ListwiseSFTTrainer
+from movie_lens_reranker.ListwiseSFTTrainer import (
+    ListwiseSFTTrainer,
+    RankerEmbeddingProjector,
+)
 from movie_lens_reranker.OnnxExportbleQwenReranker import OnnxExportableQwenReranker
 
 
@@ -37,26 +42,102 @@ def _ensure_peft_torchao_compat() -> None:
     """Prevents PEFT >=0.21 from crashing on Kaggle's preinstalled torchao 0.10.0 during CPU LoRA merge."""
     try:
         import peft.import_utils as peft_import_utils
+
         peft_import_utils.is_torchao_available()
     except ImportError:
         try:
             import peft.import_utils as peft_import_utils
+
             peft_import_utils.is_torchao_available = lambda: False
         except Exception:
             pass
         try:
             import peft.tuners.lora.torchao as peft_lora_torchao
+
             peft_lora_torchao.is_torchao_available = lambda: False
         except Exception:
             pass
+
+
+def _build_projector_from_state_dict(
+    proj_state: Dict[str, torch.Tensor],
+    emb_dim: int,
+    hidden_size: int,
+    device: Union[str, torch.device] = "cpu",
+) -> nn.Module:
+    """
+    Reconstructs either the normalized `RankerEmbeddingProjector` (`linear.weight`, `norm.*`, `scale`)
+    or a legacy bare `nn.Linear` (`weight`, `bias`) checkpoint transparently.
+    """
+    float_state = {k: v.detach().cpu().float() for k, v in proj_state.items()}
+    if "linear.weight" in float_state:
+        projector: nn.Module = RankerEmbeddingProjector(emb_dim, hidden_size)
+    else:
+        projector = nn.Linear(emb_dim, hidden_size, dtype=torch.float32)
+    projector.load_state_dict(float_state)
+    return projector.to(device=device, dtype=torch.float32).eval()
+
+
+def _clone_projector_to_cpu(orig_proj: nn.Module) -> nn.Module:
+    """Creates a clean float32 CPU copy of either `RankerEmbeddingProjector` or `nn.Linear`."""
+    state = {k: v.detach().cpu().float() for k, v in orig_proj.state_dict().items()}
+    in_features = int(
+        getattr(orig_proj, "in_features", orig_proj.weight.shape[1])
+    )
+    out_features = int(
+        getattr(orig_proj, "out_features", orig_proj.weight.shape[0])
+    )
+    return _build_projector_from_state_dict(
+        state, emb_dim=in_features, hidden_size=out_features, device="cpu"
+    )
+
+
+def _convert_onnx_fp32_to_fp16(
+    fp32_model: onnx.ModelProto,
+    node_block_list: Optional[List[str]] = None,
+) -> onnx.ModelProto:
+    """
+    Converts an FP32 ONNX graph to mixed-precision FP16 while preserving FP32 graph I/O
+    (`keep_io_types=True`) and keeping numerically sensitive ops (RMSNorm, Softmax/LogSoftmax)
+    plus `projector` and `candidate_head` nodes in FP32.
+    """
+    try:
+        from onnxruntime.transformers import float16 as ort_fp16
+    except ImportError:
+        from onnxconverter_common import float16 as ort_fp16
+
+    extra_blocked_ops = [
+        "Softmax",
+        "LogSoftmax",
+        "Pow",
+        "ReduceMean",
+        "Sqrt",
+        "LayerNormalization",
+        "SkipLayerNormalization",
+    ]
+    default_blocked = list(getattr(ort_fp16, "DEFAULT_OP_BLOCK_LIST", []))
+    op_block_list = list(dict.fromkeys(default_blocked + extra_blocked_ops))
+
+    blocked_nodes = list(node_block_list or [])
+    for node in fp32_model.graph.node:
+        if "projector" in node.name or "candidate_head" in node.name:
+            if node.name not in blocked_nodes:
+                blocked_nodes.append(node.name)
+
+    return ort_fp16.convert_float_to_float16(
+        fp32_model,
+        keep_io_types=True,
+        op_block_list=op_block_list,
+        node_block_list=blocked_nodes if blocked_nodes else None,
+    )
 
 
 def _compute_safe_smoothquant_scales(
     s_x: torch.Tensor,
     s_w: torch.Tensor,
     alpha: float,
-    min_scale: float = 0.35,
-    max_scale: float = 2.5,
+    min_scale: float = 0.15,
+    max_scale: float = 6.0,
 ) -> torch.Tensor:
     """
     Computes bounded per-channel SmoothQuant migration scales.
@@ -78,7 +159,7 @@ def _compute_safe_smoothquant_scales(
 def apply_smoothquant_smoothing(
     qwen_model: nn.Module,
     act_max: Dict[str, torch.Tensor],
-    alpha: float = 0.35,
+    alpha: float = 0.5,
 ) -> nn.Module:
     """
     Song Han MIT HAN Lab SmoothQuant (Xiao et al., ICML 2023):
@@ -182,7 +263,7 @@ def _collect_channel_activation_stats(
     projector: Optional[nn.Module] = None,
     calibration_embs: Optional[List[Any]] = None,
     max_calib_samples: int = 64,
-    max_seq_len: int = 768,
+    max_seq_len: int = 1024,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
     """
     Runs a lightweight calibration forward pass to collect per-channel max(|X|) for SmoothQuant.
@@ -201,6 +282,7 @@ def _collect_channel_activation_stats(
 
     for name, mod in qwen_model.named_modules():
         if isinstance(mod, nn.Linear) and name.endswith(target_suffixes):
+
             def _make_hook(layer_name: str):
                 def _hook(m, inp, out):
                     x = inp[0].detach().float()
@@ -217,6 +299,7 @@ def _collect_channel_activation_stats(
                         )
                         act_sum[layer_name] += cur_sum
                         act_count[layer_name] += flat.size(0)
+
                 return _hook
 
             handles.append(mod.register_forward_hook(_make_hook(name)))
@@ -309,8 +392,7 @@ def _collect_channel_activation_stats(
             h.remove()
 
     act_mean = {
-        k: (act_sum[k] / max(1, act_count[k])).clamp(min=1e-5)
-        for k in act_sum
+        k: (act_sum[k] / max(1, act_count[k])).clamp(min=1e-5) for k in act_sum
     }
     _log_export("  Completed activation stats collection", t0=t0)
     return act_max, act_mean
@@ -327,11 +409,15 @@ class RerankerCalibrationDataReader(CalibrationDataReader):
         emb_token_id: int,
         top_k: int,
         ranker_emb_dim: int,
-        max_seq_len: int = 768,
+        max_seq_len: int = 1024,
     ):
         super().__init__()
         self.tokenizer = tokenizer
-        self.prompts = prompts if prompts and len(prompts) > 0 else ["Default calibration prompt for reranker."]
+        self.prompts = (
+            prompts
+            if prompts and len(prompts) > 0
+            else ["Default calibration prompt for reranker."]
+        )
         self.embs = embs
         self.emb_token_id = int(emb_token_id)
         self.top_k = int(top_k)
@@ -386,17 +472,39 @@ def _quantize_onnx_model(
     top_k: int = 20,
     ranker_emb_dim: int = 24,
 ) -> str:
-    """Applies W4A16 (`int4` / `awq_w4a16`) or W8A8 (`int8` / `smoothquant_w8a8`) quantization."""
+    """
+    Applies target precision / quantization mode:
+      - `fp32` / `none`: unquantized FP32
+      - `fp16`: mixed-precision FP16 (FP32 I/O + RMSNorm + LogSoftmax + projector/head)
+      - `awq_w4a16` / `awq` / `int4`: mixed-precision FP16 graph -> 4-bit MatMulNBits (true W4A16)
+      - `awq_w4a32`: legacy 4-bit MatMulNBits over FP32 activations
+      - `smoothquant_w8a8` / `smoothquant` / `int8` / `smoothquant_w8a8_dynamic`:
+        SmoothQuant-smoothed dynamic per-token W8A8 (`quantize_dynamic`, `reduce_range=False`)
+      - `smoothquant_w8a8_static`: SmoothQuant-smoothed static QDQ W8A8 with Percentile (99.95)
+        calibration, `reduce_range=False`, and `down_proj` protected in FP32
+    """
     t0 = time.monotonic()
     mode = quantize_mode.lower()
-    if mode in (
-        "int4",
-        "awq",
-        "awq_w4a16",
-        "int8",
-        "smoothquant",
-        "smoothquant_w8a8",
-    ):
+
+    if mode == "fp16":
+        _log_export(f"  Converting ONNX graph to mixed-precision FP16 -> {final_onnx_path}...")
+        fp32_proto = onnx.load(fp32_onnx_path)
+        fp16_proto = _convert_onnx_fp32_to_fp16(fp32_proto)
+        del fp32_proto
+        onnx.save(fp16_proto, final_onnx_path)
+        del fp16_proto
+        if fp32_onnx_path != final_onnx_path and os.path.exists(fp32_onnx_path):
+            os.remove(fp32_onnx_path)
+        gc.collect()
+        size_mb = os.path.getsize(final_onnx_path) / (1024 * 1024)
+        _log_export(f"  Finished FP16 conversion ({size_mb:.1f} MB)", t0=t0)
+        return final_onnx_path
+
+    w4_modes = ("int4", "awq", "awq_w4a16", "awq_w4a32")
+    w8_dynamic_modes = ("int8", "smoothquant", "smoothquant_w8a8", "smoothquant_w8a8_dynamic")
+    w8_static_modes = ("smoothquant_w8a8_static",)
+
+    if mode in w4_modes + w8_dynamic_modes + w8_static_modes:
         _log_export(f"  Quantizing ONNX graph ({mode}) -> {final_onnx_path}...")
         model_proto = onnx.load(fp32_onnx_path)
         num_layers = max(
@@ -410,15 +518,20 @@ def _quantize_onnx_model(
         )
         last_layer_tag = f"layers.{num_layers - 1}/" if num_layers > 2 else None
 
-        # Keep projector, candidate_head, boundary layers, and attention MatMuls in FP32 for W8A8
+        is_w8 = mode in w8_dynamic_modes + w8_static_modes
+        is_w8_static = mode in w8_static_modes
+
+        # Keep projector, candidate_head, boundary layers, attention MatMuls, and (for static W8A8)
+        # outlier-heavy SwiGLU `down_proj` nodes in full precision.
         excluded_nodes = []
         for node in model_proto.graph.node:
             node_lower = node.name.lower()
             if "projector" in node.name or "candidate_head" in node.name:
                 excluded_nodes.append(node.name)
-            elif mode in ("int8", "smoothquant", "smoothquant_w8a8") and (
+            elif is_w8 and (
                 "layers.0/" in node.name
                 or (last_layer_tag is not None and last_layer_tag in node.name)
+                or (is_w8_static and "down_proj" in node_lower)
                 or (
                     node.op_type == "MatMul"
                     and "self_attn" in node_lower
@@ -426,13 +539,20 @@ def _quantize_onnx_model(
                 )
             ):
                 excluded_nodes.append(node.name)
-        del model_proto
-        gc.collect()
 
-        if mode in ("int4", "awq", "awq_w4a16"):
-            model_proto_awq = onnx.load(fp32_onnx_path)
+        if mode in w4_modes:
+            if mode != "awq_w4a32":
+                _log_export("  Converting backbone to FP16 before 4-bit quantization (true W4A16)...")
+                model_for_nbits = _convert_onnx_fp32_to_fp16(
+                    model_proto, node_block_list=excluded_nodes
+                )
+                del model_proto
+                gc.collect()
+            else:
+                model_for_nbits = model_proto
+
             quantizer = MatMulNBitsQuantizer(
-                model=model_proto_awq,
+                model=model_for_nbits,
                 bits=4,
                 block_size=128,
                 is_symmetric=True,
@@ -442,8 +562,23 @@ def _quantize_onnx_model(
             quantizer.model.save_model_to_file(
                 final_onnx_path, use_external_data_format=False
             )
-            del quantizer, model_proto_awq
+            del quantizer, model_for_nbits
+        elif mode in w8_dynamic_modes:
+            del model_proto
+            gc.collect()
+            quantize_dynamic(
+                model_input=fp32_onnx_path,
+                model_output=final_onnx_path,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+                reduce_range=False,
+                op_types_to_quantize=["MatMul", "Gemm"],
+                nodes_to_exclude=excluded_nodes,
+                extra_options={"MatMulConstBOnly": True},
+            )
         else:
+            del model_proto
+            gc.collect()
             reader = RerankerCalibrationDataReader(
                 tokenizer=tokenizer,
                 prompts=calibration_prompts,
@@ -451,6 +586,7 @@ def _quantize_onnx_model(
                 emb_token_id=emb_token_id,
                 top_k=top_k,
                 ranker_emb_dim=ranker_emb_dim,
+                max_seq_len=1024,
             )
             quantize_static(
                 model_input=fp32_onnx_path,
@@ -460,10 +596,15 @@ def _quantize_onnx_model(
                 weight_type=QuantType.QInt8,
                 activation_type=QuantType.QUInt8,
                 per_channel=True,
-                reduce_range=True,
+                reduce_range=False,
                 op_types_to_quantize=["MatMul", "Gemm"],
                 nodes_to_exclude=excluded_nodes,
-                calibrate_method=CalibrationMethod.MinMax,
+                calibrate_method=CalibrationMethod.Percentile,
+                extra_options={
+                    "percentile": 99.95,
+                    "CalibPercentile": 99.95,
+                    "ActivationSymmetric": False,
+                },
             )
 
         if fp32_onnx_path != final_onnx_path and os.path.exists(fp32_onnx_path):
@@ -471,9 +612,7 @@ def _quantize_onnx_model(
 
         gc.collect()
         size_mb = os.path.getsize(final_onnx_path) / (1024 * 1024)
-        _log_export(
-            f"  Finished quantization ({mode}, {size_mb:.1f} MB)", t0=t0
-        )
+        _log_export(f"  Finished quantization ({mode}, {size_mb:.1f} MB)", t0=t0)
         return final_onnx_path
 
     if fp32_onnx_path != final_onnx_path:
@@ -496,9 +635,7 @@ def _run_torch_onnx_export(
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=DeprecationWarning)
         warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)
-        warnings.filterwarnings(
-            "ignore", message=".*Exporting aten::index operator.*"
-        )
+        warnings.filterwarnings("ignore", message=".*Exporting aten::index operator.*")
         with torch.no_grad():
             torch.onnx.export(
                 wrapper,
@@ -532,9 +669,9 @@ def save_reusable_checkpoint(
     candidate_labels: List[str],
     include_ranker_embeddings: bool = True,
     extra_metadata: Optional[Dict[str, Any]] = None,
-    training_hyperparams_path: str = None,
-    query_yaml_path: str = None,
-    passages_yaml_path: str = None,
+    training_hyperparams_path: Optional[str] = None,
+    query_yaml_path: Optional[str] = None,
+    passages_yaml_path: Optional[str] = None,
 ) -> str:
     """
     Saves a lightweight (~11.5 MB) portable checkpoint containing trained LoRA adapters,
@@ -572,8 +709,10 @@ def save_reusable_checkpoint(
         os.path.join(checkpoint_dir, "reranker_config.json"), "w", encoding="utf-8"
     ) as f:
         json.dump(config_payload, f, indent=2)
-        
-    if training_hyperparams_path is not None and os.path.exists(training_hyperparams_path):
+
+    if training_hyperparams_path is not None and os.path.exists(
+        training_hyperparams_path
+    ):
         dest_path = os.path.join(checkpoint_dir, "training_hyperparameters.json")
         shutil.copyfile(training_hyperparams_path, dest_path)
 
@@ -581,14 +720,15 @@ def save_reusable_checkpoint(
         file_name = Path(query_yaml_path).name
         dest_path = os.path.join(checkpoint_dir, file_name)
         shutil.copyfile(query_yaml_path, dest_path)
-        
+
     if passages_yaml_path is not None and os.path.exists(passages_yaml_path):
         file_name = Path(passages_yaml_path).name
         dest_path = os.path.join(checkpoint_dir, file_name)
         shutil.copyfile(passages_yaml_path, dest_path)
-        
+
     _log_export(f"Saved portable checkpoint to {checkpoint_dir}", t0=t0)
     return checkpoint_dir
+
 
 def _build_triton_artifacts(
     merged_qwen: nn.Module,
@@ -604,9 +744,9 @@ def _build_triton_artifacts(
     quantize_mode: str = "none",
     calibration_prompts: Optional[List[str]] = None,
     calibration_embs: Optional[List[Any]] = None,
-    smoothquant_alpha: float = 0.35,
-    training_hyperparams_path: str = None,
-    yaml_paths: List[Path] = None,
+    smoothquant_alpha: float = 0.5,
+    training_hyperparams_path: Optional[str] = None,
+    yaml_paths: Optional[List[Path]] = None,
 ) -> str:
     t0 = time.monotonic()
     version_dir = os.path.join(triton_model_dir, "1")
@@ -614,8 +754,13 @@ def _build_triton_artifacts(
     tokenizer.save_pretrained(triton_model_dir)
 
     mode = quantize_mode.lower()
-    if mode in ("smoothquant", "smoothquant_w8a8"):
-        act_max, act_mean = _collect_channel_activation_stats(
+    if mode in (
+        "smoothquant",
+        "smoothquant_w8a8",
+        "smoothquant_w8a8_dynamic",
+        "smoothquant_w8a8_static",
+    ):
+        act_max, _ = _collect_channel_activation_stats(
             qwen_model=merged_qwen,
             tokenizer=tokenizer,
             calibration_prompts=calibration_prompts,
@@ -626,8 +771,13 @@ def _build_triton_artifacts(
             calibration_embs=calibration_embs,
         )
         t_scale = time.monotonic()
-        apply_smoothquant_smoothing(merged_qwen, act_max=act_max, alpha=smoothquant_alpha)
-        _log_export(f"  Applied {mode} channel smoothing", t0=t_scale)
+        apply_smoothquant_smoothing(
+            merged_qwen, act_max=act_max, alpha=smoothquant_alpha
+        )
+        _log_export(
+            f"  Applied {mode} channel smoothing (alpha={smoothquant_alpha})",
+            t0=t_scale,
+        )
 
     onnx_wrapper = OnnxExportableQwenReranker(
         qwen_model=merged_qwen,
@@ -670,7 +820,14 @@ def _build_triton_artifacts(
 
     triton_kind = (
         "KIND_CPU"
-        if mode in ("int8", "smoothquant", "smoothquant_w8a8")
+        if mode
+        in (
+            "int8",
+            "smoothquant",
+            "smoothquant_w8a8",
+            "smoothquant_w8a8_dynamic",
+            "smoothquant_w8a8_static",
+        )
         else "KIND_GPU"
     )
     config_pbtxt = (
@@ -706,8 +863,10 @@ def _build_triton_artifacts(
             f,
             indent=2,
         )
-        
-    if training_hyperparams_path is not None and os.path.exists(training_hyperparams_path):
+
+    if training_hyperparams_path is not None and os.path.exists(
+        training_hyperparams_path
+    ):
         dest_path = os.path.join(triton_model_dir, "training_hyperparameters.json")
         shutil.copyfile(training_hyperparams_path, dest_path)
 
@@ -716,10 +875,8 @@ def _build_triton_artifacts(
             file_name = path.name
             dest_path = os.path.join(triton_model_dir, file_name)
             shutil.copy2(path, dest_path)
-    
-    _log_export(
-        f"Completed Triton bundle ({mode}) -> {triton_model_dir}", t0=t0
-    )
+
+    _log_export(f"Completed Triton bundle ({mode}) -> {triton_model_dir}", t0=t0)
     return final_onnx_path
 
 
@@ -731,7 +888,7 @@ def export_from_reusable_checkpoint(
     quantize_mode: str = "awq_w4a16",
     calibration_prompts: Optional[List[str]] = None,
     calibration_embs: Optional[List[Any]] = None,
-    smoothquant_alpha: float = 0.35,
+    smoothquant_alpha: float = 0.5,
 ) -> str:
     """
     Reloads a saved portable checkpoint, merges LoRA into base model on CPU,
@@ -747,7 +904,7 @@ def export_from_reusable_checkpoint(
         os.path.join(checkpoint_dir, "reranker_config.json"), "r", encoding="utf-8"
     ) as f:
         cfg = json.load(f)
-    
+
     resolved_base = base_model_path or cfg["base_model_id"]
     top_k = int(cfg["top_k"])
     emb_dim = int(cfg["ranker_emb_dim"])
@@ -785,15 +942,15 @@ def export_from_reusable_checkpoint(
     proj_file = os.path.join(checkpoint_dir, "ranker_projector.safetensors")
     if include_ranker_embeddings and os.path.exists(proj_file):
         hidden_size = int(merged_qwen.config.hidden_size)
-        projector_cpu = torch.nn.Linear(emb_dim, hidden_size, dtype=torch.float32)
         proj_state = load_file(proj_file)
-        projector_cpu.load_state_dict({k: v.float() for k, v in proj_state.items()})
-        projector_cpu.eval()
-        
+        projector_cpu = _build_projector_from_state_dict(
+            proj_state, emb_dim=emb_dim, hidden_size=hidden_size, device="cpu"
+        )
+
     hyperparams_path = os.path.join(checkpoint_dir, "training_hyperparameters.json")
     if not os.path.exists(hyperparams_path):
         hyperparams_path = None
-        
+
     yaml_paths = list(Path(checkpoint_dir).glob("*.yaml"))
 
     _log_export(f"[{quantize_mode}] 4/4 Building Triton ONNX artifacts...")
@@ -814,7 +971,7 @@ def export_from_reusable_checkpoint(
             calibration_embs=calibration_embs,
             smoothquant_alpha=smoothquant_alpha,
             training_hyperparams_path=hyperparams_path,
-            yaml_paths=yaml_paths
+            yaml_paths=yaml_paths,
         )
     finally:
         del merged_qwen, projector_cpu
@@ -842,26 +999,19 @@ def export_to_triton_onnx(
     quantize_mode: str = "none",
     calibration_prompts: Optional[List[str]] = None,
     calibration_embs: Optional[List[Any]] = None,
-    smoothquant_alpha: float = 0.35,
-    training_hyperparams_path: str = None,
-    yaml_paths :  Optional[List[Path]] = None,
+    smoothquant_alpha: float = 0.5,
+    training_hyperparams_path: Optional[str] = None,
+    yaml_paths: Optional[List[Path]] = None,
 ) -> str:
     """Exports trained model directly to a Triton ONNX repository."""
     t0 = time.monotonic()
-    _log_export(f"[{quantize_mode}] Starting export_to_triton_onnx -> {triton_model_dir}")
+    _log_export(
+        f"[{quantize_mode}] Starting export_to_triton_onnx -> {triton_model_dir}"
+    )
     unwrapped = trained_trainer._unwrap_model()
     projector_cpu = None
     if include_ranker_embeddings and hasattr(unwrapped, "ranker_emb_projector"):
-        orig_proj = unwrapped.ranker_emb_projector
-        projector_cpu = torch.nn.Linear(
-            orig_proj.in_features,
-            orig_proj.out_features,
-            dtype=torch.float32,
-        )
-        projector_cpu.load_state_dict(
-            {k: v.detach().cpu().float() for k, v in orig_proj.state_dict().items()}
-        )
-        projector_cpu.eval()
+        projector_cpu = _clone_projector_to_cpu(unwrapped.ranker_emb_projector)
 
     tmp_adapter_dir = os.path.join(triton_model_dir, "_tmp_lora_adapter")
     trained_trainer.save_model(tmp_adapter_dir)
@@ -883,7 +1033,7 @@ def export_to_triton_onnx(
     del base_fp32
     merged_qwen.eval()
     shutil.rmtree(tmp_adapter_dir, ignore_errors=True)
-    
+
     try:
         out_path = _build_triton_artifacts(
             merged_qwen=merged_qwen,
@@ -956,12 +1106,10 @@ def load_reusable_checkpoint_in_memory(
     proj_file = os.path.join(checkpoint_dir, "ranker_projector.safetensors")
     if include_ranker_embeddings and os.path.exists(proj_file):
         hidden_size = int(merged_qwen.config.hidden_size)
-        projector = torch.nn.Linear(
-            emb_dim, hidden_size, dtype=torch.float32
-        ).to(device)
         proj_state = load_file(proj_file)
-        projector.load_state_dict({k: v.float() for k, v in proj_state.items()})
-        projector.eval()
+        projector = _build_projector_from_state_dict(
+            proj_state, emb_dim=emb_dim, hidden_size=hidden_size, device=device
+        )
 
     in_memory_model = (
         OnnxExportableQwenReranker(
