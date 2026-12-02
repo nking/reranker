@@ -1,5 +1,6 @@
 import gc
 import json
+import logging
 import os
 import shutil
 import time
@@ -30,7 +31,6 @@ from movie_lens_reranker.ListwiseSFTTrainer import (
 )
 from movie_lens_reranker.OnnxExportbleQwenReranker import OnnxExportableQwenReranker
 
-import logging
 
 def _log_export(msg: str, t0: Optional[float] = None) -> None:
     if t0 is not None:
@@ -93,19 +93,178 @@ def _clone_projector_to_cpu(orig_proj: nn.Module) -> nn.Module:
     )
 
 
+def _clamp_extreme_negative_fp32_constants(
+    model: onnx.ModelProto,
+    threshold: float = -1e10,
+    clamp_val: float = -1e4,
+) -> int:
+    """
+    Replaces FP32 sentinel mask values (such as `torch.finfo(torch.float32).min = -3.4e38`)
+    with `-1e4` before FP16 conversion so masked attention positions stay finite in FP16
+    and left-padded rows never produce `Softmax([-inf, ..., -inf]) = NaN`.
+    """
+    from onnx import numpy_helper
+
+    clamped_count = 0
+
+    def _clamp_tensor_proto(tp: onnx.TensorProto) -> bool:
+        if tp.data_type != onnx.TensorProto.FLOAT:
+            return False
+        arr = numpy_helper.to_array(tp)
+        if arr.size == 0 or not np.any(arr < threshold):
+            return False
+        clamped = np.where(arr < threshold, np.float32(clamp_val), arr).astype(
+            np.float32
+        )
+        new_tp = numpy_helper.from_array(clamped, name=tp.name)
+        tp.CopyFrom(new_tp)
+        return True
+
+    for init in model.graph.initializer:
+        if _clamp_tensor_proto(init):
+            clamped_count += 1
+
+    for node in model.graph.node:
+        if node.op_type in ("Constant", "ConstantOfShape"):
+            for attr in node.attribute:
+                if attr.type == onnx.AttributeProto.TENSOR and attr.HasField("t"):
+                    if _clamp_tensor_proto(attr.t):
+                        clamped_count += 1
+                elif node.op_type == "Constant" and attr.name == "value_float":
+                    if attr.f < threshold:
+                        attr.f = float(clamp_val)
+                        clamped_count += 1
+                elif node.op_type == "Constant" and attr.name == "value_floats":
+                    changed = False
+                    for idx, val in enumerate(attr.floats):
+                        if val < threshold:
+                            attr.floats[idx] = float(clamp_val)
+                            changed = True
+                    if changed:
+                        clamped_count += 1
+
+    return clamped_count
+
+
+def _remove_fp16_cast_bridges(model: onnx.ModelProto) -> int:
+    """
+    Eliminates redundant `Cast(to=FP16) -> Cast(to=FP32)` pairs that
+    `convert_float_to_float16` inserts between consecutive FP32-blocked nodes
+    (e.g., `Pow -> Cast(FP16) -> Cast(FP32) -> ReduceMean` inside `Qwen2RMSNorm`,
+    which overflows `x^2 > 65504` to `+inf` -> `NaN`).
+    """
+    graph = model.graph
+    graph_output_names = {out.name for out in graph.output}
+
+    def _cast_target_dtype(node: onnx.NodeProto) -> Optional[int]:
+        if node.op_type != "Cast":
+            return None
+        for attr in node.attribute:
+            if attr.name == "to":
+                return int(attr.i)
+        return None
+
+    # Map FP16 cast output -> original FP32 input for casts inserted by convert_float_to_float16
+    fp16_cast_by_out: Dict[str, Tuple[onnx.NodeProto, str]] = {}
+    for node in graph.node:
+        if (
+            _cast_target_dtype(node) == onnx.TensorProto.FLOAT16
+            and len(node.input) == 1
+            and len(node.output) == 1
+            and "cast_to_fp16" in node.name
+        ):
+            fp16_cast_by_out[node.output[0]] = (node, node.input[0])
+
+    # Find Cast(to=FP32) nodes consuming those FP16 cast outputs
+    rewire_map: Dict[str, str] = {}
+    fp32_casts_to_remove = set()
+    for idx, node in enumerate(graph.node):
+        if (
+            _cast_target_dtype(node) == onnx.TensorProto.FLOAT
+            and len(node.input) == 1
+            and len(node.output) == 1
+            and node.input[0] in fp16_cast_by_out
+            and node.output[0] not in graph_output_names
+        ):
+            _, orig_fp32_input = fp16_cast_by_out[node.input[0]]
+            rewire_map[node.output[0]] = orig_fp32_input
+            fp32_casts_to_remove.add(idx)
+
+    if not rewire_map:
+        return 0
+
+    # Follow chains if any exist
+    def _resolve(name: str) -> str:
+        seen = set()
+        cur = name
+        while cur in rewire_map and cur not in seen:
+            seen.add(cur)
+            cur = rewire_map[cur]
+        return cur
+
+    # Rewire downstream consumers directly to the original FP32 tensor
+    for idx, node in enumerate(graph.node):
+        if idx in fp32_casts_to_remove:
+            continue
+        for i, inp_name in enumerate(node.input):
+            if inp_name in rewire_map:
+                node.input[i] = _resolve(inp_name)
+
+    # Determine which FP16 cast outputs are still consumed after rewiring
+    still_used = set(graph_output_names)
+    for idx, node in enumerate(graph.node):
+        if idx in fp32_casts_to_remove:
+            continue
+        still_used.update(node.input)
+
+    indices_to_remove = set(fp32_casts_to_remove)
+    for idx, node in enumerate(graph.node):
+        if idx in indices_to_remove:
+            continue
+        if (
+            len(node.output) == 1
+            and node.output[0] in fp16_cast_by_out
+            and node.output[0] not in still_used
+        ):
+            indices_to_remove.add(idx)
+
+    removed_tensors = set(rewire_map.keys())
+    for idx in indices_to_remove:
+        removed_tensors.update(graph.node[idx].output)
+
+    kept_nodes = [
+        node for idx, node in enumerate(graph.node) if idx not in indices_to_remove
+    ]
+    del graph.node[:]
+    graph.node.extend(kept_nodes)
+
+    kept_vi = [vi for vi in graph.value_info if vi.name not in removed_tensors]
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+
+    return len(rewire_map)
+
+
 def _convert_onnx_fp32_to_fp16(
     fp32_model: onnx.ModelProto,
     node_block_list: Optional[List[str]] = None,
 ) -> onnx.ModelProto:
     """
     Converts an FP32 ONNX graph to mixed-precision FP16 while preserving FP32 graph I/O
-    (`keep_io_types=True`) and keeping numerically sensitive ops (RMSNorm, Softmax/LogSoftmax)
-    plus `projector` and `candidate_head` nodes in FP32.
+    (`keep_io_types=True`) and keeping numerically sensitive subgraphs (all RMSNorm/LayerNorm
+    blocks, attention mask Add + Softmax, LogSoftmax, `projector`, and `candidate_head`)
+    continuously in FP32 without intermediate FP16 cast bridges.
     """
     try:
         from onnxruntime.transformers import float16 as ort_fp16
     except ImportError:
         from onnxconverter_common import float16 as ort_fp16
+
+    clamped = _clamp_extreme_negative_fp32_constants(fp32_model)
+    if clamped > 0:
+        _log_export(
+            f"  Clamped {clamped} extreme negative FP32 mask constant(s) to -1e4 before FP16 conversion"
+        )
 
     extra_blocked_ops = [
         "Softmax",
@@ -119,18 +278,47 @@ def _convert_onnx_fp32_to_fp16(
     default_blocked = list(getattr(ort_fp16, "DEFAULT_OP_BLOCK_LIST", []))
     op_block_list = list(dict.fromkeys(default_blocked + extra_blocked_ops))
 
-    blocked_nodes = list(node_block_list or [])
+    # Identify mask-addition nodes directly feeding Softmax so Add + Softmax stay in FP32 together
+    producer_by_output = {
+        out: node for node in fp32_model.graph.node for out in node.output
+    }
+    softmax_input_nodes = set()
     for node in fp32_model.graph.node:
-        if "projector" in node.name or "candidate_head" in node.name:
-            if node.name not in blocked_nodes:
-                blocked_nodes.append(node.name)
+        if node.op_type == "Softmax":
+            for inp in node.input:
+                prod = producer_by_output.get(inp)
+                if prod is not None and prod.op_type == "Add":
+                    softmax_input_nodes.add(prod.name)
 
-    return ort_fp16.convert_float_to_float16(
+    blocked_nodes = list(node_block_list or [])
+    blocked_set = set(blocked_nodes)
+    for node in fp32_model.graph.node:
+        name = node.name
+        name_lower = name.lower()
+        should_block = (
+            "projector" in name_lower
+            or "candidate_head" in name_lower
+            or "layernorm" in name_lower
+            or "/norm/" in name_lower
+            or "rotary" in name_lower
+            or name in softmax_input_nodes
+        )
+        if should_block and name not in blocked_set:
+            blocked_nodes.append(name)
+            blocked_set.add(name)
+
+    fp16_model = ort_fp16.convert_float_to_float16(
         fp32_model,
         keep_io_types=True,
         op_block_list=op_block_list,
         node_block_list=blocked_nodes if blocked_nodes else None,
     )
+    removed_bridges = _remove_fp16_cast_bridges(fp16_model)
+    if removed_bridges > 0:
+        _log_export(
+            f"  Removed {removed_bridges} redundant FP16->FP32 cast bridges inside FP32-protected subgraphs"
+        )
+    return fp16_model
 
 
 def _compute_safe_smoothquant_scales(
@@ -542,43 +730,38 @@ def _quantize_onnx_model(
             ):
                 excluded_nodes.append(node.name)
 
-        if mode in w4_modes:
-            if mode != "awq_w4a32":
-                _log_export("  Converting backbone to FP16 before 4-bit quantization (true W4A16)...")
-                model_for_nbits = _convert_onnx_fp32_to_fp16(
-                    model_proto, node_block_list=excluded_nodes
+        root_logger = logging.getLogger()
+        prev_log_level = root_logger.level
+        root_logger.setLevel(logging.WARNING)
+        try:
+            if mode in w4_modes:
+                if mode != "awq_w4a32":
+                    _log_export(
+                        "  Converting backbone to FP16 before 4-bit quantization (true W4A16)..."
+                    )
+                    model_for_nbits = _convert_onnx_fp32_to_fp16(
+                        model_proto, node_block_list=excluded_nodes
+                    )
+                    del model_proto
+                    gc.collect()
+                else:
+                    model_for_nbits = model_proto
+
+                quantizer = MatMulNBitsQuantizer(
+                    model=model_for_nbits,
+                    bits=4,
+                    block_size=128,
+                    is_symmetric=True,
+                    nodes_to_exclude=excluded_nodes,
                 )
+                quantizer.process()
+                quantizer.model.save_model_to_file(
+                    final_onnx_path, use_external_data_format=False
+                )
+                del quantizer, model_for_nbits
+            elif mode in w8_dynamic_modes:
                 del model_proto
                 gc.collect()
-            else:
-                model_for_nbits = model_proto
-
-            quantizer = MatMulNBitsQuantizer(
-                model=model_for_nbits,
-                bits=4,
-                block_size=128,
-                is_symmetric=True,
-                nodes_to_exclude=excluded_nodes,
-            )
-            root_logger = logging.getLogger()
-            prev_level = root_logger.level
-            root_logger.setLevel(logging.WARNING)
-            try:
-                quantizer.process()
-            finally:
-                root_logger.setLevel(prev_level)
-            
-            quantizer.model.save_model_to_file(
-                final_onnx_path, use_external_data_format=False
-            )
-            del quantizer, model_for_nbits
-        elif mode in w8_dynamic_modes:
-            del model_proto
-            gc.collect()
-            root_logger = logging.getLogger()
-            prev_level = root_logger.level
-            root_logger.setLevel(logging.WARNING)
-            try:
                 quantize_dynamic(
                     model_input=fp32_onnx_path,
                     model_output=final_onnx_path,
@@ -589,25 +772,18 @@ def _quantize_onnx_model(
                     nodes_to_exclude=excluded_nodes,
                     extra_options={"MatMulConstBOnly": True},
                 )
-            finally:
-                root_logger.setLevel(prev_level)
-            
-        else:
-            del model_proto
-            gc.collect()
-            reader = RerankerCalibrationDataReader(
-                tokenizer=tokenizer,
-                prompts=calibration_prompts,
-                embs=calibration_embs,
-                emb_token_id=emb_token_id,
-                top_k=top_k,
-                ranker_emb_dim=ranker_emb_dim,
-                max_seq_len=1024,
-            )
-            root_logger = logging.getLogger()
-            prev_level = root_logger.level
-            root_logger.setLevel(logging.WARNING)
-            try:
+            else:
+                del model_proto
+                gc.collect()
+                reader = RerankerCalibrationDataReader(
+                    tokenizer=tokenizer,
+                    prompts=calibration_prompts,
+                    embs=calibration_embs,
+                    emb_token_id=emb_token_id,
+                    top_k=top_k,
+                    ranker_emb_dim=ranker_emb_dim,
+                    max_seq_len=1024,
+                )
                 quantize_static(
                     model_input=fp32_onnx_path,
                     model_output=final_onnx_path,
@@ -626,9 +802,9 @@ def _quantize_onnx_model(
                         "ActivationSymmetric": False,
                     },
                 )
-            finally:
-                root_logger.setLevel(prev_level)
-            
+        finally:
+            root_logger.setLevel(prev_log_level)
+
         if fp32_onnx_path != final_onnx_path and os.path.exists(fp32_onnx_path):
             os.remove(fp32_onnx_path)
 
