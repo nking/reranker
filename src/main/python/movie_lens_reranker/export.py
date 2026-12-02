@@ -146,6 +146,120 @@ def _clamp_extreme_negative_fp32_constants(
     return clamped_count
 
 
+def _cast_target_dtype(node: onnx.NodeProto) -> Optional[int]:
+    if node.op_type != "Cast":
+        return None
+    for attr in node.attribute:
+        if attr.name == "to":
+            return int(attr.i)
+    return None
+
+
+def _deduplicate_cast_nodes(model: onnx.ModelProto) -> int:
+    """
+    Collapses duplicate `Cast` nodes that cast the exact same input tensor to the exact
+    same target dtype. Works around an `onnxruntime.transformers.float16` /
+    `onnxconverter_common` bug where sharing an FP16 tensor (such as Qwen2's 4D causal
+    mask `/backbone/Where_1_output_0`) across multiple FP32-blocked nodes emits multiple
+    `Cast` nodes with identical names (causing ONNX Runtime load failure).
+    """
+    graph = model.graph
+    graph_output_names = {out.name for out in graph.output}
+
+    canonical_by_key: Dict[Tuple[str, int], str] = {}
+    rewire_map: Dict[str, str] = {}
+    duplicate_indices = set()
+
+    for idx, node in enumerate(graph.node):
+        to_dtype = _cast_target_dtype(node)
+        if to_dtype is None or len(node.input) != 1 or len(node.output) != 1:
+            continue
+        in_name = node.input[0]
+        out_name = node.output[0]
+        key = (in_name, to_dtype)
+        if key not in canonical_by_key:
+            canonical_by_key[key] = out_name
+        elif out_name not in graph_output_names:
+            duplicate_indices.add(idx)
+            canonical_out = canonical_by_key[key]
+            if out_name != canonical_out:
+                rewire_map[out_name] = canonical_out
+
+    if not duplicate_indices:
+        return 0
+
+    def _resolve(name: str) -> str:
+        seen = set()
+        cur = name
+        while cur in rewire_map and cur not in seen:
+            seen.add(cur)
+            cur = rewire_map[cur]
+        return cur
+
+    if rewire_map:
+        for idx, node in enumerate(graph.node):
+            if idx in duplicate_indices:
+                continue
+            for i, inp_name in enumerate(node.input):
+                if inp_name in rewire_map:
+                    node.input[i] = _resolve(inp_name)
+
+    removed_tensors = set(rewire_map.keys())
+    kept_nodes = [
+        node for idx, node in enumerate(graph.node) if idx not in duplicate_indices
+    ]
+    del graph.node[:]
+    graph.node.extend(kept_nodes)
+
+    seen_vi = set()
+    kept_vi = []
+    for vi in graph.value_info:
+        if vi.name in removed_tensors or vi.name in seen_vi:
+            continue
+        seen_vi.add(vi.name)
+        kept_vi.append(vi)
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+
+    return len(duplicate_indices)
+
+
+def _ensure_unique_node_names(model: onnx.ModelProto) -> int:
+    """
+    Guarantees every non-empty node name in `model.graph.node` is unique and
+    deduplicates `model.graph.value_info` entries by tensor name.
+    """
+    graph = model.graph
+    seen_names = set()
+    renamed = 0
+    for node in graph.node:
+        if not node.name:
+            continue
+        if node.name in seen_names:
+            base = node.name
+            suffix = 1
+            candidate = f"{base}__dup{suffix}"
+            while candidate in seen_names:
+                suffix += 1
+                candidate = f"{base}__dup{suffix}"
+            node.name = candidate
+            renamed += 1
+        seen_names.add(node.name)
+
+    seen_vi = set()
+    kept_vi = []
+    for vi in graph.value_info:
+        if vi.name in seen_vi:
+            continue
+        seen_vi.add(vi.name)
+        kept_vi.append(vi)
+    if len(kept_vi) != len(graph.value_info):
+        del graph.value_info[:]
+        graph.value_info.extend(kept_vi)
+
+    return renamed
+
+
 def _remove_fp16_cast_bridges(model: onnx.ModelProto) -> int:
     """
     Eliminates redundant `Cast(to=FP16) -> Cast(to=FP32)` pairs that
@@ -155,14 +269,6 @@ def _remove_fp16_cast_bridges(model: onnx.ModelProto) -> int:
     """
     graph = model.graph
     graph_output_names = {out.name for out in graph.output}
-
-    def _cast_target_dtype(node: onnx.NodeProto) -> Optional[int]:
-        if node.op_type != "Cast":
-            return None
-        for attr in node.attribute:
-            if attr.name == "to":
-                return int(attr.i)
-        return None
 
     # Map FP16 cast output -> original FP32 input for casts inserted by convert_float_to_float16
     fp16_cast_by_out: Dict[str, Tuple[onnx.NodeProto, str]] = {}
@@ -313,10 +419,20 @@ def _convert_onnx_fp32_to_fp16(
         op_block_list=op_block_list,
         node_block_list=blocked_nodes if blocked_nodes else None,
     )
+    deduped_casts = _deduplicate_cast_nodes(fp16_model)
+    if deduped_casts > 0:
+        _log_export(
+            f"  Deduplicated {deduped_casts} shared Cast node(s) created during FP16 conversion"
+        )
     removed_bridges = _remove_fp16_cast_bridges(fp16_model)
     if removed_bridges > 0:
         _log_export(
             f"  Removed {removed_bridges} redundant FP16->FP32 cast bridges inside FP32-protected subgraphs"
+        )
+    renamed_nodes = _ensure_unique_node_names(fp16_model)
+    if renamed_nodes > 0:
+        _log_export(
+            f"  Disambiguated {renamed_nodes} duplicate node name(s) after FP16 conversion"
         )
     return fp16_model
 
@@ -755,6 +871,7 @@ def _quantize_onnx_model(
                     nodes_to_exclude=excluded_nodes,
                 )
                 quantizer.process()
+                _ensure_unique_node_names(quantizer.model.model)
                 quantizer.model.save_model_to_file(
                     final_onnx_path, use_external_data_format=False
                 )
