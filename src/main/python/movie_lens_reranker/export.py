@@ -829,20 +829,26 @@ def _quantize_onnx_model(
 
         # Keep projector, candidate_head, boundary layers, attention MatMuls, and
         # outlier-heavy SwiGLU `down_proj` nodes in full precision for all W8A8 modes.
+        # Keep projector, candidate_head, boundary layers (0 and last), and (for W8A8)
+        # outlier-heavy SwiGLU `down_proj` + attention MatMuls in higher precision.
         excluded_nodes = []
         for node in model_proto.graph.node:
             node_lower = node.name.lower()
-            if "projector" in node.name or "candidate_head" in node.name:
+            if (
+                    "projector" in node.name
+                    or "candidate_head" in node.name
+                    or "layers.0/" in node.name
+                    or (
+                    last_layer_tag is not None and last_layer_tag in node.name)
+            ):
                 excluded_nodes.append(node.name)
             elif is_w8 and (
-                "layers.0/" in node.name
-                or (last_layer_tag is not None and last_layer_tag in node.name)
-                or "down_proj" in node_lower
-                or (
-                    node.op_type == "MatMul"
-                    and "self_attn" in node_lower
-                    and "proj" not in node_lower
-                )
+                    "down_proj" in node_lower
+                    or (
+                            node.op_type == "MatMul"
+                            and "self_attn" in node_lower
+                            and "proj" not in node_lower
+                    )
             ):
                 excluded_nodes.append(node.name)
 
@@ -866,7 +872,7 @@ def _quantize_onnx_model(
                 quantizer = MatMulNBitsQuantizer(
                     model=model_for_nbits,
                     bits=4,
-                    block_size=128,
+                    block_size=32,
                     is_symmetric=True,
                     nodes_to_exclude=excluded_nodes,
                 )

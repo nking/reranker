@@ -564,7 +564,7 @@ class PipelineRunner:
                 early_stopping_patience = 3
             elif n_train <= 50_000:
                 train_batch_size = 4
-                eval_batch_size = 8
+                eval_batch_size = 4
                 grad_accum = 8
                 epochs = 2 if is_hpo else 3
                 evals_per_epoch = 4
