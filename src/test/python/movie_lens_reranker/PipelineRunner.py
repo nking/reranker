@@ -216,6 +216,8 @@ class PipelineRunner:
         self.seed = seed
 
         self.yaml_version = "2.0.0"
+        self.query_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.QUERY)
+        self.passages_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.PASSAGES)
 
         self.DataSize = DataSize.TINY3 if self.is_unit_test else DataSize.FULL
 
@@ -428,7 +430,7 @@ class PipelineRunner:
 
     def _run_test_phase_in_fresh_subprocess(
             self,
-            quantize_mode: str = "smoothquant_w8a8",
+            quantize_mode: str = "awq_w4a16",
             chkpt: TestCheckPointType = TestCheckPointType.HPO,
             fail_on_quant_parity: bool = False,
             checkpoint_dir: Optional[str] = None,
@@ -562,9 +564,9 @@ class PipelineRunner:
                 early_stopping_patience = 3
             elif n_train <= 50_000:
                 train_batch_size = 4
-                eval_batch_size = 4
+                eval_batch_size = 8
                 grad_accum = 8
-                epochs = 3
+                epochs = 2 if is_hpo else 3
                 evals_per_epoch = 4
                 n_trials = 3
                 early_stopping_patience = 3
@@ -595,9 +597,11 @@ class PipelineRunner:
         if max_steps > 0 or total_steps <= 20:
             step_freq = 1
             logging_steps = 1
+            warmup_steps = 0
         else:
             step_freq = max(1, steps_per_epoch // evals_per_epoch)
             logging_steps = step_freq
+            warmup_steps = max(1, int(round(total_steps * 0.05)))
 
         return {
             "train_batch_size": train_batch_size,
@@ -607,6 +611,7 @@ class PipelineRunner:
             "max_steps": max_steps,
             "step_freq": step_freq,
             "logging_steps": logging_steps,
+            "warmup_steps": warmup_steps,
             "n_trials": n_trials,
             "early_stopping_patience": early_stopping_patience,
             "use_grad_checkpointing": self.USE_CUDA,
@@ -670,7 +675,10 @@ class PipelineRunner:
         }
         return sub_ds, sub_qrels
 
-    def run_pipeline(self) -> Dict[str, Any]:
+    def run_pipeline(
+            self,
+            quantize_mode: str = "awq_w4a16",
+    ) -> Dict[str, Any]:
         if get_kaggle():
             self._verify_kaggle_t4x2_readiness(
                 require_ddp_two_processes=True
@@ -722,10 +730,14 @@ class PipelineRunner:
                 ):
                     if self.USE_CUDA:
                         return self._run_test_phase_in_fresh_subprocess(
+                            quantize_mode=quantize_mode,
                             chkpt=TestCheckPointType.HPO,
                             timeout_seconds=test_timeout,
                         )
-                    return self.run_test_phase(chkpt=TestCheckPointType.HPO)
+                    return self.run_test_phase(
+                        quantize_mode=quantize_mode,
+                        chkpt=TestCheckPointType.HPO,
+                    )
             except Exception as exc:
                 print(
                     f"[PipelineRunner][Rank {rank}] Test phase failed: {exc}",
@@ -741,6 +753,7 @@ class PipelineRunner:
             train_phase: TrainPhase = TrainPhase.BEST,
             hyperparams: Optional[Dict[str, Union[float, int]]] = None,
             assert_saved_checkpoint: bool = False,
+            quantize_mode: str = "awq_w4a16",
     ) -> Dict[str, Any]:
         if get_kaggle():
             self._verify_kaggle_t4x2_readiness(
@@ -795,10 +808,14 @@ class PipelineRunner:
                 ):
                     if self.USE_CUDA:
                         return self._run_test_phase_in_fresh_subprocess(
+                            quantize_mode=quantize_mode,
                             chkpt=TestCheckPointType.TRAIN,
                             timeout_seconds=test_timeout,
                         )
-                    return self.run_test_phase(chkpt=TestCheckPointType.TRAIN)
+                    return self.run_test_phase(
+                        quantize_mode=quantize_mode,
+                        chkpt=TestCheckPointType.TRAIN,
+                    )
             except Exception as exc:
                 print(
                     f"[PipelineRunner][Rank {rank}] Test phase failed: {exc}",
@@ -882,6 +899,7 @@ class PipelineRunner:
             weight_decay=float(hyperparams["weight_decay"]),
             step_freq=sched["step_freq"],
             logging_steps=sched["logging_steps"],
+            warmup_steps=sched["warmup_steps"],
             include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
             train_batch_size=sched["train_batch_size"],
             eval_batch_size=sched["eval_batch_size"],
@@ -927,6 +945,12 @@ class PipelineRunner:
             distill_alpha=0.05,
             distill_temperature=2.0,
             emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.0)),
+        )
+
+        assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
+            f"SFTTrainer dropped {len(self.eval_qrels_dict) - len(trainer.eval_dataset)} "
+            f"eval rows (likely exceeded MAX_SEQ_TOKEN_LENGTH={self.MAX_SEQ_TOKEN_LENGTH}), "
+            "misaligning eval_qrels_dict!"
         )
 
         self.print_model_characteristics(
@@ -975,14 +999,8 @@ class PipelineRunner:
                     candidate_labels=self.CANDIDATE_LABELS,
                     include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
                     training_hyperparams_path=self.train_params_path,
-                    query_yaml_path=get_yaml_prompt_path(
-                        prompt_type=Prompt_Type.QUERY,
-                        version=self.yaml_version,
-                    ),
-                    passages_yaml_path=get_yaml_prompt_path(
-                        prompt_type=Prompt_Type.PASSAGES,
-                        version=self.yaml_version,
-                    ),
+                    query_yaml_path=self.query_yaml_path,
+                    passages_yaml_path=self.passages_yaml_path,
                 )
 
                 if assert_saved_checkpoint:
@@ -1078,15 +1096,22 @@ class PipelineRunner:
             self.eval_qrels_dict, self.eval_dataset
         )
 
-        best_trained_trainer: Optional[ListwiseSFTTrainer] = None
         best_score_so_far = -float("inf")
         state = PartialState()
         use_hpo_early_stopping = True
         hpo_es_patience = sched["early_stopping_patience"]
         hpo_es_threshold = 3e-4
+        meta_es_cb = (
+            EarlyStoppingCallback(
+                early_stopping_patience=hpo_es_patience,
+                early_stopping_threshold=hpo_es_threshold,
+            )
+            if use_hpo_early_stopping
+            else None
+        )
 
         def objective(trial: optuna.Trial) -> float:
-            nonlocal best_trained_trainer, best_score_so_far
+            nonlocal best_score_so_far
             if state.is_main_process:
                 # lora_r [8, 16]
                 sampled_params = {
@@ -1137,6 +1162,7 @@ class PipelineRunner:
                 weight_decay=weight_decay,
                 step_freq=step_freq,
                 logging_steps=sched["logging_steps"],
+                warmup_steps=sched["warmup_steps"],
                 include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
                 train_batch_size=train_batch_size,
                 eval_batch_size=eval_batch_size,
@@ -1179,6 +1205,12 @@ class PipelineRunner:
                 emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.0)),
             )
 
+            assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
+                f"SFTTrainer dropped {len(self.eval_qrels_dict) - len(trainer.eval_dataset)} "
+                f"eval rows (likely exceeded MAX_SEQ_TOKEN_LENGTH={self.MAX_SEQ_TOKEN_LENGTH}), "
+                "misaligning eval_qrels_dict!"
+            )
+
             trainer.train()
             if trainer.state.best_metric is not None:
                 target_score = float(trainer.state.best_metric)
@@ -1189,17 +1221,62 @@ class PipelineRunner:
             if state.is_main_process and os.path.exists(trial_output_dir):
                 shutil.rmtree(trial_output_dir, ignore_errors=True)
 
-            trainer.optimizer = None
-            trainer.lr_scheduler = None
-
+            # Persist the best checkpoint immediately so VRAM is freed before the next trial
+            # and progress survives even if Kaggle hits its 12-hour wall-clock limit later.
             if target_score > best_score_so_far:
                 best_score_so_far = target_score
-                if best_trained_trainer is not None:
-                    del best_trained_trainer
-                best_trained_trainer = trainer
-            else:
-                del trainer
+                if state.is_main_process:
+                    with open(self.best_hpo_history_path, "w", encoding="utf-8") as f:
+                        json.dump(trainer.state.log_history, f, indent=2)
+                    print(
+                        f"[MetricsTracker] Saved new best HPO history (trial {trial.number}, "
+                        f"score={target_score:.4f}) -> {self.best_hpo_history_path}",
+                        flush=True,
+                    )
 
+                    with open(self.best_params_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "best_value": float(target_score),
+                                **self._build_run_metadata_dict(
+                                    sampled_params, sched, meta_es_cb
+                                ),
+                            },
+                            f,
+                            indent=2,
+                        )
+                    print(
+                        f"\n[Optuna HPO] New best trial {trial.number} ({target_score:.4f}) "
+                        f"saved to {self.best_params_path}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                    save_reusable_checkpoint(
+                        trained_trainer=trainer,
+                        tokenizer=self.tokenizer,
+                        checkpoint_dir=self.portable_best_hpo_ckpt_dir,
+                        base_model_id=MODEL_ID,
+                        emb_token_id=self.emb_token_id,
+                        candidate_token_ids=self.candidate_token_ids,
+                        top_k=self.NUM_CANDIDATES,
+                        ranker_emb_dim=self.RANKER_OUT_FEATURES,
+                        candidate_labels=self.CANDIDATE_LABELS,
+                        include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
+                        training_hyperparams_path=self.best_params_path,
+                        query_yaml_path=self.query_yaml_path,
+                        passages_yaml_path=self.passages_yaml_path,
+                    )
+
+                if (
+                    torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                ):
+                    torch.distributed.barrier()
+
+            trainer.optimizer = None
+            trainer.lr_scheduler = None
+            del trainer
             gc.collect()
             if self.USE_CUDA:
                 torch.cuda.empty_cache()
@@ -1218,67 +1295,6 @@ class PipelineRunner:
         assert study.best_value >= 0.0, (
             f"Expected best_value >= 0.0, got {study.best_value}"
         )
-
-        meta_es_cb = (
-            EarlyStoppingCallback(
-                early_stopping_patience=hpo_es_patience,
-                early_stopping_threshold=hpo_es_threshold,
-            )
-            if use_hpo_early_stopping
-            else None
-        )
-
-        if best_trained_trainer is not None and PartialState().is_main_process:
-            with open(self.best_hpo_history_path, "w", encoding="utf-8") as f:
-                json.dump(best_trained_trainer.state.log_history, f, indent=2)
-            print(
-                f"[MetricsTracker] Saved best HPO training and evaluation history to {self.best_hpo_history_path}"
-            )
-
-            with open(self.best_params_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "best_value": float(study.best_value),
-                        **self._build_run_metadata_dict(
-                            study.best_params, sched, meta_es_cb
-                        ),
-                    },
-                    f,
-                    indent=2,
-                )
-            print(
-                f"\n[Optuna HPO] Best trial value ({study.best_value:.4f}) and parameters saved to {self.best_params_path}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-            save_reusable_checkpoint(
-                trained_trainer=best_trained_trainer,
-                tokenizer=self.tokenizer,
-                checkpoint_dir=self.portable_best_hpo_ckpt_dir,
-                base_model_id=MODEL_ID,
-                emb_token_id=self.emb_token_id,
-                candidate_token_ids=self.candidate_token_ids,
-                top_k=self.NUM_CANDIDATES,
-                ranker_emb_dim=self.RANKER_OUT_FEATURES,
-                candidate_labels=self.CANDIDATE_LABELS,
-                include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
-                training_hyperparams_path=self.best_params_path,
-                query_yaml_path=get_yaml_prompt_path(
-                    prompt_type=Prompt_Type.QUERY,
-                    version=self.yaml_version,
-                ),
-                passages_yaml_path=get_yaml_prompt_path(
-                    prompt_type=Prompt_Type.PASSAGES,
-                    version=self.yaml_version,
-                ),
-            )
-
-        if best_trained_trainer is not None:
-            del best_trained_trainer
-            gc.collect()
-            if self.USE_CUDA:
-                torch.cuda.empty_cache()
 
     def _run_onnx_batched_inference(
             self,
@@ -1696,8 +1712,8 @@ class PipelineRunner:
                 comparison_name="smoothquant_w8a8_vs_fp32",
                 actual_log_probs=sq_log_probs,
                 desired_log_probs=fp32_log_probs,
-                prob_rtol=0.35 if self.is_unit_test else 0.25,
-                prob_atol=0.55,
+                prob_rtol=0.25,
+                prob_atol=0.20,
                 log_rtol=sq_log_rtol,
                 log_atol=sq_log_atol,
                 check_first_n=n_samples,
@@ -1717,8 +1733,8 @@ class PipelineRunner:
                 comparison_name="awq_w4a16_vs_fp32",
                 actual_log_probs=awq_log_probs,
                 desired_log_probs=fp32_log_probs,
-                prob_rtol=0.35,
-                prob_atol=0.55,
+                prob_rtol=0.25,
+                prob_atol=0.20,
                 log_rtol=0.45,
                 log_atol=awq_log_atol,
                 check_first_n=n_samples,
@@ -1761,6 +1777,7 @@ class PipelineRunner:
             weight_decay: float = 0.0,
             step_freq: int = 5,
             logging_steps: int = 1,
+            warmup_steps: int = 0,
             include_ranker_embeddings: bool = True,
             train_batch_size: int = 4,
             eval_batch_size: int = 8,
@@ -1788,6 +1805,8 @@ class PipelineRunner:
             dataloader_num_workers=2 if self.USE_CUDA else 0,
             learning_rate=learning_rate,
             weight_decay=weight_decay,
+            warmup_steps=warmup_steps,
+            max_grad_norm=1.0,
             num_train_epochs=epochs,
             max_steps=max_steps,
             fp16=(self.DTYPE == torch.float16),
@@ -1931,8 +1950,8 @@ class PipelineRunner:
                 ):
                     ratings_uri_list.append(ratings_uri_dict[k])
         
-        query_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.QUERY)
-        passages_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.PASSAGES)
+        query_yaml_path = self.query_yaml_path
+        passages_yaml_path = self.passages_yaml_path
 
         uh = UserHistory(
             ratings_uri_list=ratings_uri_list,
@@ -2005,16 +2024,8 @@ class PipelineRunner:
         finally:
             trained_trainer.compute_metrics = orig_compute_metrics
 
-        q_path = Path(
-            get_yaml_prompt_path(
-                prompt_type=Prompt_Type.QUERY, version=self.yaml_version
-            )
-        )
-        y_path = Path(
-            get_yaml_prompt_path(
-                prompt_type=Prompt_Type.PASSAGES, version=self.yaml_version
-            )
-        )
+        q_path = Path(self.query_yaml_path)
+        y_path = Path(self.passages_yaml_path)
         yaml_paths = [q_path, y_path]
 
         onnx_path = export_to_triton_onnx(
@@ -2468,7 +2479,7 @@ class PipelineRunner:
 
     def run_test_phase(
             self,
-            quantize_mode: str = "smoothquant_w8a8",
+            quantize_mode: str = "awq_w4a16",
             chkpt: TestCheckPointType = TestCheckPointType.HPO,
             fail_on_quant_parity: bool = False,
             checkpoint_dir: Optional[str] = None,
@@ -3130,11 +3141,11 @@ class PipelineRunner:
             (
                 "smoothquant_w8a8",
                 0.25,
-                0.55,
+                0.20,
                 0.40,
                 round(0.40 * cand_scale, 4),
             ),
-            ("awq_w4a16", 0.35, 0.55, 0.45, round(0.45 * cand_scale, 4)),
+            ("awq_w4a16", 0.25, 0.20, 0.45, round(0.45 * cand_scale, 4)),
         ]
 
         for variant_name, prob_rtol, prob_atol, log_rtol, log_atol in quant_specs:

@@ -160,6 +160,7 @@ def apply_smoothquant_smoothing(
     qwen_model: nn.Module,
     act_max: Dict[str, torch.Tensor],
     alpha: float = 0.5,
+    smooth_down_proj: bool = True,
 ) -> nn.Module:
     """
     Song Han MIT HAN Lab SmoothQuant (Xiao et al., ICML 2023):
@@ -231,7 +232,7 @@ def apply_smoothquant_smoothing(
 
         # 3. Smooth post-SwiGLU activations: up_proj -> down_proj
         down_key = f"{prefix}.mlp.down_proj"
-        if down_key in act_max and layer.mlp.up_proj.bias is None:
+        if smooth_down_proj and down_key in act_max and layer.mlp.up_proj.bias is None:
             s_x = act_max[down_key].to(
                 device=layer.mlp.down_proj.weight.device, dtype=torch.float32
             )
@@ -479,9 +480,10 @@ def _quantize_onnx_model(
       - `awq_w4a16` / `awq` / `int4`: mixed-precision FP16 graph -> 4-bit MatMulNBits (true W4A16)
       - `awq_w4a32`: legacy 4-bit MatMulNBits over FP32 activations
       - `smoothquant_w8a8` / `smoothquant` / `int8` / `smoothquant_w8a8_dynamic`:
-        SmoothQuant-smoothed dynamic per-token W8A8 (`quantize_dynamic`, `reduce_range=False`)
+        SmoothQuant-smoothed dynamic per-token W8A8 (`quantize_dynamic`, `reduce_range=True`,
+        with `down_proj` protected in FP32)
       - `smoothquant_w8a8_static`: SmoothQuant-smoothed static QDQ W8A8 with Percentile (99.95)
-        calibration, `reduce_range=False`, and `down_proj` protected in FP32
+        calibration, `reduce_range=True`, and `down_proj` protected in FP32
     """
     t0 = time.monotonic()
     mode = quantize_mode.lower()
@@ -519,10 +521,9 @@ def _quantize_onnx_model(
         last_layer_tag = f"layers.{num_layers - 1}/" if num_layers > 2 else None
 
         is_w8 = mode in w8_dynamic_modes + w8_static_modes
-        is_w8_static = mode in w8_static_modes
 
-        # Keep projector, candidate_head, boundary layers, attention MatMuls, and (for static W8A8)
-        # outlier-heavy SwiGLU `down_proj` nodes in full precision.
+        # Keep projector, candidate_head, boundary layers, attention MatMuls, and
+        # outlier-heavy SwiGLU `down_proj` nodes in full precision for all W8A8 modes.
         excluded_nodes = []
         for node in model_proto.graph.node:
             node_lower = node.name.lower()
@@ -531,7 +532,7 @@ def _quantize_onnx_model(
             elif is_w8 and (
                 "layers.0/" in node.name
                 or (last_layer_tag is not None and last_layer_tag in node.name)
-                or (is_w8_static and "down_proj" in node_lower)
+                or "down_proj" in node_lower
                 or (
                     node.op_type == "MatMul"
                     and "self_attn" in node_lower
@@ -571,7 +572,7 @@ def _quantize_onnx_model(
                 model_output=final_onnx_path,
                 weight_type=QuantType.QInt8,
                 per_channel=True,
-                reduce_range=False,
+                reduce_range=True,
                 op_types_to_quantize=["MatMul", "Gemm"],
                 nodes_to_exclude=excluded_nodes,
                 extra_options={"MatMulConstBOnly": True},
@@ -596,7 +597,7 @@ def _quantize_onnx_model(
                 weight_type=QuantType.QInt8,
                 activation_type=QuantType.QUInt8,
                 per_channel=True,
-                reduce_range=False,
+                reduce_range=True,
                 op_types_to_quantize=["MatMul", "Gemm"],
                 nodes_to_exclude=excluded_nodes,
                 calibrate_method=CalibrationMethod.Percentile,
@@ -772,7 +773,10 @@ def _build_triton_artifacts(
         )
         t_scale = time.monotonic()
         apply_smoothquant_smoothing(
-            merged_qwen, act_max=act_max, alpha=smoothquant_alpha
+            merged_qwen,
+            act_max=act_max,
+            alpha=smoothquant_alpha,
+            smooth_down_proj=False,
         )
         _log_export(
             f"  Applied {mode} channel smoothing (alpha={smoothquant_alpha})",

@@ -162,9 +162,11 @@ class ListwiseSFTTrainer(SFTTrainer):
     def create_accelerator_and_postprocess(self):
         super().create_accelerator_and_postprocess()
         if self.args.fp16 and self.accelerator.scaler is not None:
-            # Start below float16's 65504 ceiling so initial backward gradients on T4
+            # Start well below float16's 65504 ceiling so initial backward gradients on T4
             # do not overflow on steps 1-2 before GradScaler backs off.
-            self.accelerator.scaler._init_scale = 4096.0
+            self.accelerator.scaler._init_scale = 512.0
+            if getattr(self.accelerator.scaler, "_scale", None) is not None:
+                self.accelerator.scaler._scale.fill_(512.0)
 
     def _unwrap_model(self, model: Optional[nn.Module] = None) -> nn.Module:
         """Unwraps DDP / Accelerate model wrappers (called by both Trainer and export.py)."""
@@ -193,9 +195,17 @@ class ListwiseSFTTrainer(SFTTrainer):
 
         def _record_projector_grad_norm(grad: torch.Tensor):
             if grad is not None:
-                self._diag_accum["proj_grad_norm_sum"] += (
-                    grad.detach().float().norm().item()
-                )
+                grad_norm = grad.detach().float().norm().item()
+                if (
+                    self.args.fp16
+                    and hasattr(self, "accelerator")
+                    and self.accelerator is not None
+                    and self.accelerator.scaler is not None
+                ):
+                    scale = float(self.accelerator.scaler.get_scale())
+                    if scale > 0.0:
+                        grad_norm /= scale
+                self._diag_accum["proj_grad_norm_sum"] += grad_norm
                 self._diag_accum["proj_grad_steps"] += 1.0
             return None
 
@@ -225,7 +235,13 @@ class ListwiseSFTTrainer(SFTTrainer):
                 "ranker_emb_projector",
                 self.ranker_emb_projector,
             )
-            proj_embs = proj_module(ranker_embs).to(dtype=output.dtype)
+            # Keep RankerEmbeddingProjector Linear + LayerNorm strictly in FP32 even
+            # inside outer FP16 autocast regions to prevent T4 FP16 overflow.
+            with torch.amp.autocast(
+                device_type=output.device.type, enabled=False
+            ):
+                proj_embs = proj_module(ranker_embs)
+            proj_embs = proj_embs.to(dtype=output.dtype)
 
             mask = input_ids == self.emb_token_id
             batch_size, n_slots, _ = proj_embs.shape
@@ -382,11 +398,9 @@ class ListwiseSFTTrainer(SFTTrainer):
                         0.0, 1.0 - self.listwise_loss_alpha - effective_distill_alpha
                     )
                     total_loss = (
-                        supervised_weight * base_sft_loss
-                        + self.listwise_loss_alpha
-                        * listwise_focal_loss.to(dtype=base_sft_loss.dtype)
-                        + effective_distill_alpha
-                        * kd_loss.to(dtype=base_sft_loss.dtype)
+                        supervised_weight * base_sft_loss.float()
+                        + self.listwise_loss_alpha * listwise_focal_loss.float()
+                        + effective_distill_alpha * kd_loss.float()
                     )
 
                     if model.training:
