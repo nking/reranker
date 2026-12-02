@@ -30,6 +30,7 @@ from movie_lens_reranker.ListwiseSFTTrainer import (
 )
 from movie_lens_reranker.OnnxExportbleQwenReranker import OnnxExportableQwenReranker
 
+import logging
 
 def _log_export(msg: str, t0: Optional[float] = None) -> None:
     if t0 is not None:
@@ -559,7 +560,14 @@ def _quantize_onnx_model(
                 is_symmetric=True,
                 nodes_to_exclude=excluded_nodes,
             )
-            quantizer.process()
+            root_logger = logging.getLogger()
+            prev_level = root_logger.level
+            root_logger.setLevel(logging.WARNING)
+            try:
+                quantizer.process()
+            finally:
+                root_logger.setLevel(prev_level)
+            
             quantizer.model.save_model_to_file(
                 final_onnx_path, use_external_data_format=False
             )
@@ -567,16 +575,23 @@ def _quantize_onnx_model(
         elif mode in w8_dynamic_modes:
             del model_proto
             gc.collect()
-            quantize_dynamic(
-                model_input=fp32_onnx_path,
-                model_output=final_onnx_path,
-                weight_type=QuantType.QInt8,
-                per_channel=True,
-                reduce_range=True,
-                op_types_to_quantize=["MatMul", "Gemm"],
-                nodes_to_exclude=excluded_nodes,
-                extra_options={"MatMulConstBOnly": True},
-            )
+            root_logger = logging.getLogger()
+            prev_level = root_logger.level
+            root_logger.setLevel(logging.WARNING)
+            try:
+                quantize_dynamic(
+                    model_input=fp32_onnx_path,
+                    model_output=final_onnx_path,
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                    reduce_range=True,
+                    op_types_to_quantize=["MatMul", "Gemm"],
+                    nodes_to_exclude=excluded_nodes,
+                    extra_options={"MatMulConstBOnly": True},
+                )
+            finally:
+                root_logger.setLevel(prev_level)
+            
         else:
             del model_proto
             gc.collect()
@@ -589,25 +604,31 @@ def _quantize_onnx_model(
                 ranker_emb_dim=ranker_emb_dim,
                 max_seq_len=1024,
             )
-            quantize_static(
-                model_input=fp32_onnx_path,
-                model_output=final_onnx_path,
-                calibration_data_reader=reader,
-                quant_format=QuantFormat.QDQ,
-                weight_type=QuantType.QInt8,
-                activation_type=QuantType.QUInt8,
-                per_channel=True,
-                reduce_range=True,
-                op_types_to_quantize=["MatMul", "Gemm"],
-                nodes_to_exclude=excluded_nodes,
-                calibrate_method=CalibrationMethod.Percentile,
-                extra_options={
-                    "percentile": 99.95,
-                    "CalibPercentile": 99.95,
-                    "ActivationSymmetric": False,
-                },
-            )
-
+            root_logger = logging.getLogger()
+            prev_level = root_logger.level
+            root_logger.setLevel(logging.WARNING)
+            try:
+                quantize_static(
+                    model_input=fp32_onnx_path,
+                    model_output=final_onnx_path,
+                    calibration_data_reader=reader,
+                    quant_format=QuantFormat.QDQ,
+                    weight_type=QuantType.QInt8,
+                    activation_type=QuantType.QUInt8,
+                    per_channel=True,
+                    reduce_range=True,
+                    op_types_to_quantize=["MatMul", "Gemm"],
+                    nodes_to_exclude=excluded_nodes,
+                    calibrate_method=CalibrationMethod.Percentile,
+                    extra_options={
+                        "percentile": 99.95,
+                        "CalibPercentile": 99.95,
+                        "ActivationSymmetric": False,
+                    },
+                )
+            finally:
+                root_logger.setLevel(prev_level)
+            
         if fp32_onnx_path != final_onnx_path and os.path.exists(fp32_onnx_path):
             os.remove(fp32_onnx_path)
 
