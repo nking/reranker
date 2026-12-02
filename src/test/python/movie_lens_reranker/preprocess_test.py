@@ -29,13 +29,13 @@ from movie_lens_reranker.RerankerPromptFormatter import (
     RerankerPromptFormatter,
 )
 from movie_lens_reranker.UserHistory import UserHistory
-from movie_lens_reranker.prompts.prompt_helper import load_prompt_yamls
+from movie_lens_reranker.prompts.prompt_helper import get_yaml_prompt_path_latest, Prompt_Type
 from movie_lens_reranker.util import read_movie_tiers
 
 import numpy as np
 
 EMB_PLACEHOLDER_TOKEN = "<|vision_pad|>"
-TOP_K = 20
+NUM_CANDIDATES = 20
 
 class TestRerankerPreprocessing(unittest.TestCase):
 
@@ -75,25 +75,24 @@ class TestRerankerPreprocessing(unittest.TestCase):
             movie_rec_ts_file_uri=recommendations_timestamps_uri,
         )
 
-        self.movies = Movies(movies_uri=movies_path)
+        self.movies_path = movies_path
         
-        self.movie_tiers, self.movie_offset, self.num_catalog_movies = read_movie_tiers(
-            os.path.join(data_dir, "movie_tiers.json"))
-
+        self.movie_tiers_path = os.path.join(data_dir, "movie_tiers.json")
+       
     def test_inference_and_training_parquet_roundtrip_and_subsampling(self):
         
-        query_yaml, passages_yaml = load_prompt_yamls(version="2.0.0")
-
+        query_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.QUERY)
+        passages_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.PASSAGES)
+        
         prompt_formatter = RerankerPromptFormatter(
             user_history=self.uh,
-            movies=self.movies,
-            query_yaml=query_yaml,
-            passages_yaml=passages_yaml,
+            movies_path=self.movies_path,
+            movie_tiers_path=self.movie_tiers_path,
+            query_yaml_path=query_yaml_path,
+            passages_yaml_path=passages_yaml_path,
             emb_placeholder_token=EMB_PLACEHOLDER_TOKEN,
             max_history=20,
-            top_k=TOP_K,
-            movie_tiers=self.movie_tiers,
-            movie_offset=self.movie_offset,
+            num_candidates=NUM_CANDIDATES,
         )
 
         formatted_ds, qrels_dict, ranker_out_features = prompt_formatter.load_and_format_parquet_dataset(
@@ -118,7 +117,7 @@ class TestRerankerPreprocessing(unittest.TestCase):
             f"Missing columns: {expected_cols - set(formatted_ds.column_names)}",
         )
 
-        expected_labels = RerankerPromptFormatter.candidate_labels(TOP_K)
+        expected_labels = RerankerPromptFormatter.candidate_labels(NUM_CANDIDATES)
         first_ranked_labels_seen = set()
         
         #for idx in range(len(formatted_ds)):
@@ -129,7 +128,7 @@ class TestRerankerPreprocessing(unittest.TestCase):
             ranker_embs = np.asarray(row["ranker_embs"], dtype=np.float32)
             label_rels = row["label_rels_list"]
 
-            # 1. Verify prompt structure & placeholder token count (1 user + top_k candidates)
+            # 1. Verify prompt structure & placeholder token count (1 user + NUM_CANDIDATES candidates)
             self.assertTrue(prompt.startswith("<|im_start|>system"))
             self.assertIn("Query Time:", prompt)
             self.assertIn("User Watch History:", prompt)
@@ -137,8 +136,8 @@ class TestRerankerPreprocessing(unittest.TestCase):
             self.assertIn("Ranked IDs:<|im_end|>", prompt)
             self.assertEqual(
                 prompt.count(EMB_PLACEHOLDER_TOKEN),
-                1 + TOP_K,
-                f"Expected {1 + TOP_K} '{EMB_PLACEHOLDER_TOKEN}' tokens in prompt, got {prompt.count(EMB_PLACEHOLDER_TOKEN)}",
+                1 + NUM_CANDIDATES,
+                f"Expected {1 + NUM_CANDIDATES} '{EMB_PLACEHOLDER_TOKEN}' tokens in prompt, got {prompt.count(EMB_PLACEHOLDER_TOKEN)}",
             )
 
             # Ensure raw float vectors were not stringified into the prompt text
@@ -167,7 +166,7 @@ class TestRerankerPreprocessing(unittest.TestCase):
             self.assertTrue(completion.endswith("<|im_end|>"))
             clean_comp = completion.replace("<|im_end|>", "").strip()
             ranked_letters = [tok.strip() for tok in clean_comp.split(",")]
-            self.assertEqual(len(ranked_letters), TOP_K)
+            self.assertEqual(len(ranked_letters), NUM_CANDIDATES)
             self.assertEqual(sorted(ranked_letters), expected_labels)
 
             # 3. Verify the first ranked letter in completion is the ground-truth positive (rel == 1)
@@ -186,9 +185,9 @@ class TestRerankerPreprocessing(unittest.TestCase):
             self.assertEqual(qrel_entry[expected_pos_label], 1.0)
             self.assertEqual(sum(qrel_entry.values()), 1.0)
 
-            # 5. Verify ranker_embs numeric tensor shape (1 + top_k, 24) and finiteness
+            # 5. Verify ranker_embs numeric tensor shape (1 + NUM_CANDIDATES, 24) and finiteness
             self.assertEqual(ranker_embs.ndim, 2)
-            self.assertEqual(ranker_embs.shape[0], 1 + TOP_K)
+            self.assertEqual(ranker_embs.shape[0], 1 + NUM_CANDIDATES)
             self.assertGreater(ranker_embs.shape[1], 0)
             self.assertTrue(np.all(np.isfinite(ranker_embs)))
 

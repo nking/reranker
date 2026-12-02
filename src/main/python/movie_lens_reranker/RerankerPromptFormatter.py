@@ -19,7 +19,10 @@ from jinja2 import Template
 from movie_lens_reranker.Movies import Movies
 from movie_lens_reranker.UserHistory import UserHistory
 from movie_lens_reranker.reranker_metrics import lookup_movie_tiers
+from movie_lens_reranker.util import read_movie_tiers
 
+#this is the py03 wheel in ./wheels/
+import reranker_prompt
 
 class RerankerPromptFormatter:
     """
@@ -31,210 +34,59 @@ class RerankerPromptFormatter:
     def __init__(
             self,
             user_history: UserHistory,
-            movies: Movies,
-            movie_tiers: np.ndarray,
-            query_yaml: Dict[str, Any],
-            passages_yaml: Dict[str, Any],
+            movies_path : str,
+            movie_tiers_path : str,
+            query_yaml_path : str,
+            passages_yaml_path : str,
             emb_placeholder_token: str,
             max_history: int = 10,
-            top_k: int = 20,
-            movie_offset: int = 0,
+            num_candidates: int = 20,
     ):
         """
 
         :param user_history: this is all of the users history, not just the positive
-        :param movies:
-        :param movie_tiers:
-        :param query_yaml:
-        :param passages_yaml:
+        :param movies_path:
+        :param movie_tiers_path:
+        :param query_yaml_path:
+        :param passages_yaml_path:
         :param emb_placeholder_token:
         :param max_history:
-        :param top_k:
+        :param num_candidates:  this is equal to the ranker_top_k
         :param movie_offset:
         """
         self.user_history = user_history
-        self.movies = movies
-        self.query_yaml = query_yaml
-        self.passages_yaml = passages_yaml
-        self.top_k = top_k
+        self.movies = Movies(movies_uri=movies_path)
+        
+        self.num_candidates = num_candidates
         self.max_history = max_history
         self.emb_placeholder_token = emb_placeholder_token
+        
+        movie_tiers, movie_offset, self.num_catalog_movies = read_movie_tiers(movie_tiers_path)
+
         self.movie_tiers = np.asarray(movie_tiers, dtype=np.int32)
         
         self.movie_offset = int(movie_offset)
-        
-        self.sys_tmpl = Template(self.query_yaml["system_template"].strip())
-        self.hist_tmpl = Template(
-            self.passages_yaml["history_template"].strip())
-        self.cand_tmpl = Template(
-            self.passages_yaml["candidate_template"].strip())
-        self.query_tmpl = Template(self.query_yaml["template"].lstrip())
-        self.comp_tmpl = Template(
-            self.query_yaml["completion_template"].strip())
-        
-        self.SEASONS = {
-            1: "Winter",
-            2: "Winter",
-            3: "Spring",
-            4: "Spring",
-            5: "Spring",
-            6: "Summer",
-            7: "Summer",
-            8: "Summer",
-            9: "Fall",
-            10: "Fall",
-            11: "Fall",
-            12: "Winter",
-        }
         
         self.pad_value = user_history.pad_value
         self.ts_pad_value = user_history.ts_pad_value
         
         self._TITLE_PATTERN = re.compile(r"^(.*),\s*(The|A|An)\s*(\(\d{4}\))$")
-    
-    def _format_query_time(self, timestamps: Union[np.ndarray, List[int]]) -> \
-    List[str]:
-        """
-        Converts a 1D NumPy array of Unix UTC timestamps into a list of strings
-        e.g. ['Fall, Sat Night (Oct)', ...] in a vectorized manner.
-        """
-        ts = np.asarray(timestamps, dtype=np.int64).reshape(-1)
-        if ts.size == 0:
-            return []
         
-        days_since_epoch = ts // 86400
-        # Unix epoch (1970-01-01) was a Thursday (index 3)
-        dow = (days_since_epoch + 3) % 7
-        dow_map = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        day_names = [dow_map[d] for d in dow]
-        
-        hours = (ts % 86400) // 3600
-        
-        tods = np.empty(ts.shape, dtype=object)
-        tods[(hours >= 5) & (hours < 12)] = "Morning"
-        tods[(hours >= 12) & (hours < 17)] = "Afternoon"
-        tods[(hours >= 17) & (hours < 22)] = "Evening"
-        tods[(hours < 5) | (hours >= 22)] = "Night"
-        
-        out: List[str] = []
-        seasons_map = self.SEASONS
-        for i in range(len(ts)):
-            dt = datetime.fromtimestamp(int(ts[i]), tz=timezone.utc)
-            season = seasons_map[dt.month]
-            out.append(
-                f"{season}, {day_names[i]} {tods[i]} ({dt.strftime('%b')})")
-        
-        return out
-    
-    def _format_relative_delta(
-            self,
-            query_ts: int,
-            hist_ts: Union[np.ndarray, List[int]],
-    ) -> np.ndarray:
-        """Formats elapsed times `(query_ts - hist_ts)` into compact units ('20m ago', '10d ago')."""
-        if len(hist_ts) == 0:
-            return np.array([], dtype=str)
-        
-        hist_arr = np.asarray(hist_ts, dtype=np.int64)
-        if hist_arr.size == 0:
-            return np.empty(hist_arr.shape, dtype=str)
-        
-        diff_sec = np.maximum(0, int(query_ts) - hist_arr)
-        
-        condlist = [
-            diff_sec < 3600,
-            diff_sec < 86400,
-            diff_sec < 86400 * 30,
-        ]
-        
-        choicelist = [
-            np.char.add(np.maximum(1, diff_sec // 60).astype(str), "m ago"),
-            np.char.add((diff_sec // 3600).astype(str), "h ago"),
-            np.char.add((diff_sec // 86400).astype(str), "d ago"),
-        ]
-        
-        default = np.char.add((diff_sec // (86400 * 30)).astype(str), "mo ago")
-        
-        return np.select(condlist, choicelist, default=default)
+        self.pyo3prompt_formatter = reranker_prompt.RerankerPromptFormatter(
+            movies_path=movies_path,
+            movie_tiers_path = movie_tiers_path,
+            query_yaml_path = query_yaml_path,
+            passages_yaml_path = passages_yaml_path,
+            emb_placeholder_token="<|vision_pad|>",
+            max_history=max_history,
+            top_k=num_candidates #num_candidates
+        )
     
     @staticmethod
-    def candidate_labels(top_k: int) -> List[str]:
-        """Returns ['A',..'Z' for idx < 26, and 'C26', 'C27'], ... for larger pools before top_k subsampling."""
+    def candidate_labels(num_candidates: int) -> List[str]:
+        """Returns ['A',..'Z' for idx < 26, and 'C26', 'C27'], ... for larger pools before num_candidates subsampling."""
         return [chr(ord("A") + idx) if idx < 26 else f"C{idx}" for idx in
-            range(top_k)]
-    
-    def _format_movielens_titles(
-            self, raw_titles: Union[np.ndarray, List[str]]
-    ) -> np.ndarray:
-        """Converts movie titles such as 'Matrix, The (1999)' to 'The Matrix (1999)'."""
-        if len(raw_titles) == 0:
-            return np.array([], dtype=str)
-        
-        arr = np.asarray(raw_titles)
-        pattern = self._TITLE_PATTERN
-        
-        @np.vectorize(otypes=[str])
-        def _clean_title(raw_title: str) -> str:
-            if not isinstance(raw_title, str):
-                raw_title = str(raw_title)
-            return pattern.sub(r"\2 \1 \3", raw_title.strip())
-        
-        return cast(np.ndarray, _clean_title(arr))
-    
-    def _format_movielens_genres(
-            self, raw_genres: Union[np.ndarray, List[str]]
-    ) -> np.ndarray:
-        """Converts 'Action|Sci-Fi|Thriller' -> 'Action, Sci-Fi, Thriller'."""
-        if len(raw_genres) == 0:
-            return np.array([], dtype=str)
-        
-        arr = np.asarray(raw_genres)
-        
-        @np.vectorize(otypes=[str])
-        def _clean_genre(raw_genre: str) -> str:
-            if not isinstance(raw_genre, str):
-                raw_genre = str(raw_genre)
-            return raw_genre.strip().replace("|", ", ")
-        
-        return cast(np.ndarray, _clean_genre(arr))
-    
-    def _format_history_items(
-            self,
-            user_ids: np.ndarray,
-            timestamps: np.ndarray,
-            hist_movie_ids: np.ndarray,
-            hist_ratings: np.ndarray,
-            hist_timestamps: np.ndarray,
-            hist_titles: np.ndarray,
-            hist_genres: np.ndarray,
-    ) -> List[Dict[str, Any]]:
-        batch_history_items: List[Dict[str, Any]] = []
-        
-        for b_idx in range(len(user_ids)):
-            q_ts = int(timestamps[b_idx])
-            row_hist_ids = hist_movie_ids[b_idx]
-            
-            pad_mask = row_hist_ids == self.pad_value
-            real_hist_idx = (
-                int(np.argmax(pad_mask)) if np.any(pad_mask) else len(
-                    row_hist_ids)
-            )
-            
-            user_hist_dict = {
-                "movie_id": row_hist_ids[0:real_hist_idx],
-                "title": self._format_movielens_titles(
-                    hist_titles[b_idx][0:real_hist_idx]
-                ).tolist(),
-                "genres": self._format_movielens_genres(
-                    hist_genres[b_idx][0:real_hist_idx]
-                ).tolist(),
-                "rating": (hist_ratings[b_idx][0:real_hist_idx]).tolist(),
-                "recency": self._format_relative_delta(
-                    q_ts, hist_timestamps[b_idx][0:real_hist_idx]
-                ).tolist(),
-            }
-            batch_history_items.append(user_hist_dict)
-        return batch_history_items
+            range(num_candidates)]
     
     def _select_stratified_indices(
             self,
@@ -253,8 +105,7 @@ class RerankerPromptFormatter:
                 rng.choice(total_rows, size=max_samples, replace=False))
         
         if self.movie_tiers is not None:
-            tiers = lookup_movie_tiers(movie_ids, self.movie_tiers,
-                self.movie_offset)
+            tiers = lookup_movie_tiers(movie_ids, self.movie_tiers, self.movie_offset)
         else:
             tiers = np.mod(movie_ids, 3).astype(np.int64)
         
@@ -320,8 +171,7 @@ class RerankerPromptFormatter:
         chosen_indices = self._select_stratified_indices(
             total_rows=total_rows,
             max_samples=max_samples,
-            movie_ids=all_movie_ids if len(
-                all_movie_ids) == total_rows else None,
+            movie_ids=all_movie_ids if len(all_movie_ids) == total_rows else None,
             seed=seed,
         )
         
@@ -360,8 +210,7 @@ class RerankerPromptFormatter:
         Loads Parquet files, reading only touched Parquet row groups when `max_samples` is set,
         so heavy embedding columns and prompt rendering are processed only for the subset.
         """
-        files = [parquet_files] if isinstance(parquet_files, str) else list(
-            parquet_files)
+        files = [parquet_files] if isinstance(parquet_files, str) else list(parquet_files)
         state = PartialState()
         
         with state.main_process_first():
@@ -375,10 +224,8 @@ class RerankerPromptFormatter:
                 loaded: DatasetDict | Dataset | IterableDatasetDict | IterableDataset = (
                     load_dataset("parquet", data_files=files, split=None)
                 )
-                ds = loaded["train"] if isinstance(loaded,
-                    DatasetDict) else loaded
-                assert isinstance(ds,
-                    Dataset), f"Expected Dataset, got {type(ds)}"
+                ds = loaded["train"] if isinstance(loaded, DatasetDict) else loaded
+                assert isinstance(ds, Dataset), f"Expected Dataset, got {type(ds)}"
                 subset_tag = "all"
             #columns: ['user_id', 'movie_id', 'rating', 'timestamp', 'candidate_ids', 'candidate_scores', 'user_embedding', 'candidate_embeddings']
             arrow_schema = ds.data.schema
@@ -407,8 +254,8 @@ class RerankerPromptFormatter:
             training: bool = True,
     ) -> Tuple[Dataset, Dict[str, Dict[str, int]], int]:
         """
-        Loads preprocessed training/eval Parquet files, subsamples `top_k` candidates if
-        `num_candidates > top_k`, renders `"prompt"` and `"completion"`, and builds `qrels_dict`.
+        Loads preprocessed training/eval Parquet files, subsamples `num_candidates` candidates if
+        `num_candidates > num_candidates`, renders `"prompt"` and `"completion"`, and builds `qrels_dict`.
         """
         return self.load_and_format_parquet_dataset_subset(
             parquet_files=parquet_files,
@@ -442,7 +289,7 @@ class RerankerPromptFormatter:
                 raise ValueError(f"dataset must have column '{col}'")
         
         batch_size = min(256, max(1, len(dataset)))
-        cand_labels = RerankerPromptFormatter.candidate_labels(self.top_k)
+        cand_labels = RerankerPromptFormatter.candidate_labels(self.num_candidates)
         
         def _format_batch(
                 batch: Dict[str, List[Any]], indices: List[int]
@@ -451,7 +298,7 @@ class RerankerPromptFormatter:
             movie_ids = batch["movie_id"]
             ratings = batch["rating"]
             timestamps = batch["timestamp"]
-            candidate_ids_batch = batch["candidate_ids"]
+            candidate_ids_batch = batch["candidate_ids"] #shape (batch_size, ranker_top_k)
             candidate_scores_batch = batch["candidate_scores"]
             user_embeddings_batch = batch["user_embedding"]
             candidate_embeddings_batch = batch["candidate_embeddings"]
@@ -460,166 +307,58 @@ class RerankerPromptFormatter:
             _movie_ids = np.asarray(movie_ids, dtype=np.int32)
             _timestamps = np.asarray(timestamps, dtype=np.int64)
             
-            if self.movie_tiers is not None:
-                batch_pos_tiers = lookup_movie_tiers(
-                    _movie_ids, self.movie_tiers, self.movie_offset
-                )
-            else:
-                # Deterministic fallback tier assignment (0, 1, 2) if movie_tiers is not provided
-                batch_pos_tiers = np.mod(_movie_ids, 3).astype(np.int64)
-            
-            history_items: List[
-                Dict[str, Any]] = self._get_and_format_user_history(
-                _user_ids, _timestamps
-            )
-            candidate_items: List[
-                Dict[str, Any]] = self._get_candidate_details(
-                candidate_ids_batch, ranker_out_features=ranker_out_features
-            )
-            query_times = self._format_query_time(_timestamps)
+            #2D arrays for rust py03:
+            history_items: Dict[str, np.ndarray] = self._get_user_history(_user_ids, _timestamps)
+            candidate_items: Dict[str, np.ndarray] = self._get_candidate_details(
+                candidate_ids_batch)
             
             cur_batch_size = len(user_ids)
+            num_candidates = len(candidate_ids_batch)//cur_batch_size
             
-            out_prompts: List[str] = []
-            out_completions: List[Optional[str]] = []
-            out_labels_list: List[List[str]] = []
-            out_label_rels: List[List[int]] = []
-            out_ranker_embs: List[List[List[float]]] = []
-            out_cand_scores: List[List[float]] = []
-            out_movie_ids: List[int] = []
-            out_pos_tiers: List[int] = []
+            row_indices = [i for i in range(cur_batch_size)]
             
-            for i in range(cur_batch_size):
-                h_i = history_items[i]
+            out_dict = self.pyo3prompt_formatter.format_batch(
+                _user_ids,
+                _movie_ids,
+                _timestamps,
                 
-                # Skip if user has no prior watch history before query timestamp
-                if len(h_i["title"]) == 0:
-                    continue
+                history_items["movie_id"],
+                np.array(history_items["rating"], dtype=np.float32),
+                history_items["timestamp"],
+                self.user_history.pad_value,
                 
-                c_i = candidate_items[i]
-                h_i.pop("movie_id", None)
-                c_i.pop("movie_id", None)
+                np.asarray(candidate_ids_batch, dtype=np.int32),
+                np.asarray(candidate_scores_batch, dtype=np.float32),
+                np.asarray(user_embeddings_batch, dtype=np.float32),
+                np.asarray(candidate_embeddings_batch, dtype=np.float32),
                 
-                raw_user_emb = np.asarray(
-                    user_embeddings_batch[i], dtype=np.float32
-                ).reshape(-1)
-                user_emb = raw_user_emb[:ranker_out_features]
+                row_indices,
+                seed,
+                True,
+                True
+            )
                 
-                cand_ids = np.asarray(candidate_ids_batch[i], dtype=np.int32)
-                cand_scores = np.asarray(candidate_scores_batch[i],
-                    dtype=np.float32)
-                cand_embs = np.asarray(
-                    candidate_embeddings_batch[i], dtype=np.float32
-                ).reshape(num_candidates, ranker_out_features)
-                cand_titles = np.asarray(c_i["title"], dtype=object)
-                cand_genres = np.asarray(c_i["genres"], dtype=object)
-                
-                # Subsample to self.top_k if Parquet stores > top_k candidates
-                if len(cand_ids) > self.top_k:
-                    pos_matches = np.where(cand_ids == int(movie_ids[i]))[0]
-                    if len(pos_matches) > 0 and pos_matches[0] >= self.top_k:
-                        pos_idx = int(pos_matches[0])
-                        for arr in (
-                                cand_ids,
-                                cand_scores,
-                                cand_embs,
-                                cand_titles,
-                                cand_genres,
-                        ):
-                            arr[[0, pos_idx]] = arr[[pos_idx, 0]]
-                    cand_ids = cand_ids[: self.top_k]
-                    cand_scores = cand_scores[: self.top_k]
-                    cand_embs = cand_embs[: self.top_k]
-                    cand_titles = cand_titles[: self.top_k]
-                    cand_genres = cand_genres[: self.top_k]
-                
-                row: Dict[str, Any] = {
-                    "user_id": user_ids[i],
-                    "movie_id": movie_ids[i],
-                    "rating": ratings[i],
-                    "timestamp": timestamps[i],
-                    "query_time": query_times[i],
-                    "user_embedding": user_emb,
-                    "history_items": h_i,
-                    "candidate_ids": cand_ids,
-                    "candidate_scores": cand_scores,
-                    "candidate_embeddings": cand_embs,
-                    "candidate_items": {
-                        "title": cand_titles,
-                        "genres": cand_genres,
-                    },
-                    "labels": np.asarray(cand_labels, dtype=str),
-                }
-                
-                if training:
-                    label_rels = np.zeros(self.top_k, dtype=int)
-                    pos_matches = \
-                    np.where(row["candidate_ids"] == int(movie_ids[i]))[0]
-                    pos_slot = int(pos_matches[0]) if len(
-                        pos_matches) > 0 else 0
-                    label_rels[pos_slot] = 1
-                    row["label_rels"] = label_rels
-                    
-                    row_rng = np.random.default_rng(seed + indices[i])
-                    perm = row_rng.permutation(self.top_k)
-                    for key in (
-                            "candidate_ids",
-                            "candidate_scores",
-                            "candidate_embeddings",
-                            "label_rels",
-                    ):
-                        row[key] = row[key][perm]
-                    for key in ("title", "genres"):
-                        row["candidate_items"][key] = \
-                        row["candidate_items"][key][perm]
-                
-                ranker_embs = np.vstack(
-                    [
-                        row["user_embedding"].reshape(1, ranker_out_features),
-                        row["candidate_embeddings"].reshape(
-                            self.top_k, ranker_out_features
-                        ),
-                    ]
-                ).astype(np.float32)
-                
-                prompt, completion = self.render_prompt_and_completion(
-                    row,
-                    first_label=cand_labels[0],
-                    last_label=cand_labels[-1],
-                )
-                
-                out_prompts.append(prompt)
-                out_completions.append(completion)
-                out_labels_list.append(row["labels"].tolist())
-                out_ranker_embs.append(ranker_embs.tolist())
-                out_cand_scores.append(
-                    np.asarray(row["candidate_scores"],
-                        dtype=np.float32).tolist()
-                )
-                out_movie_ids.append(int(movie_ids[i]))
-                out_pos_tiers.append(int(batch_pos_tiers[i]))
-                if training:
-                    out_label_rels.append(row["label_rels"].tolist())
+            """
+              "prompt" : shape (kept_len * some number of characters < MAX_SEQ_TOKEN_LENGTH) not padded
+              "completion" : shape (kept_len * num_candidates * characters in the completions)
+              "labels_list" : shape (kept_len * num_candidates * characters in the labels)
+              "ranker_embs" : shape (kept_len * num_candidates * ranker_emb_len)
+              "candidate_scores" : shape (kept_len * num_candidates)
+              "movie_id" :  shape (kept_len) the input positive movie ids
+              "pos_tier" :  shape (kept_len) the movie_tier of the input positive movie ids
+                           where movie_tier = 0 for head, 1 for torso and 2 for tail of the
+                           train positives frequency distribution partitioned into top 10%, middle 80% and bottom 10%.
+              "kept_indices" :   shape (kept_len) Original batch row indices retained (empty-history rows are skipped)
+              "label_rels_list" : if training, this is shape (kept_len * num_candidates)
+            """
             
-            result: Dict[str, List[Any]] = {
-                "prompt": out_prompts,
-                "completion": out_completions,
-                "labels_list": out_labels_list,
-                "ranker_embs": out_ranker_embs,
-                "candidate_scores": out_cand_scores,
-                "movie_id": out_movie_ids,
-                "pos_tier": out_pos_tiers,
-            }
-            if training:
-                result["label_rels_list"] = out_label_rels
-            
-            return result
+            return out_dict
         
         # Deterministic fingerprint so DDP worker ranks always hit rank 0's Arrow cache
         ds_fp = getattr(dataset, "_fingerprint", "in_mem")
         tiers_tag = "with_tiers" if self.movie_tiers is not None else "no_tiers"
         fp_raw = (
-            f"{ds_fp}_s{seed}_k{self.top_k}_h{self.max_history}_"
+            f"{ds_fp}_s{seed}_k{self.num_candidates}_h{self.max_history}_"
             f"f{ranker_out_features}_t{training}_{tiers_tag}_{extra_fp_tag}"
         )
         map_fingerprint = hashlib.md5(fp_raw.encode("utf-8")).hexdigest()
@@ -645,78 +384,29 @@ class RerankerPromptFormatter:
                 row_rels = all_rels[idx]
                 qrels_dict[f"q_{idx}"] = {
                     row_labels[c_idx]: int(row_rels[c_idx])
-                    for c_idx in range(self.top_k)
+                    for c_idx in range(self.num_candidates)
                 }
         
         formatted_ds = formatted_ds.remove_columns(["labels_list"])
         return formatted_ds, qrels_dict, ranker_out_features
     
-    def render_prompt_and_completion(
-            self,
-            row: Dict[str, Any],
-            first_label: str,
-            last_label: str,
-    ) -> Tuple[str, Optional[str]]:
-        """Shared Jinja2 rendering used for both Parquet training rows and inline inference."""
-        system_prompt = self.sys_tmpl.render(
-            first_label=first_label,
-            last_label=last_label,
-        ).strip()
-        
-        history_len = len(row["history_items"]["title"])
-        history_lines = [
-            self.hist_tmpl.render(
-                title=row["history_items"]["title"][i],
-                genres=row["history_items"]["genres"][i],
-                rating=row["history_items"]["rating"][i],
-                recency=row["history_items"]["recency"][i],
-            ).strip()
-            for i in range(history_len)
-        ]
-        history_block = "\n".join(history_lines)
-        
-        candidate_len = len(row["candidate_items"]["title"])
-        candidate_lines = [
-            self.cand_tmpl.render(
-                cand_emb=self.emb_placeholder_token,
-                label=row["labels"][i],
-                title=row["candidate_items"]["title"][i],
-                genres=row["candidate_items"]["genres"][i],
-            ).strip()
-            for i in range(candidate_len)
-        ]
-        candidates_block = "\n".join(candidate_lines)
-        
-        prompt = self.query_tmpl.render(
-            system_prompt=system_prompt,
-            query_time=row["query_time"],
-            user_emb=self.emb_placeholder_token,
-            history_block=history_block,
-            candidates_block=candidates_block,
-        )
-        if not prompt.endswith("\n"):
-            prompt += "\n"
-        
-        completion = None
-        if "label_rels" in row:
-            scores = np.asarray(row["candidate_scores"], dtype=np.float32)
-            rels = np.asarray(row["label_rels"], dtype=np.int32)
-            order_idx = np.lexsort((-scores, -rels))
-            ranked_labels_list = [str(row["labels"][idx]) for idx in order_idx]
-            
-            if "join" in self.query_yaml.get("completion_template", ""):
-                completion = self.comp_tmpl.render(
-                    ranked_labels=ranked_labels_list)
-            else:
-                completion = self.comp_tmpl.render(
-                    ranked_labels=",".join(ranked_labels_list)
-                )
-        
-        return prompt, completion
-    
-    def _get_and_format_user_history(
+    def _get_user_history(
             self, user_ids: np.ndarray, timestamps: np.ndarray
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, np.ndarray]:
+        """
+        given used_ids and time_stamps, gets the max_history most recent watchd history
+        and returns it.
+        :param user_ids:
+        :param timestamps:
+        :return: dictionary of history items with the folowing keys and values being
+                  2D array of shape(batch_size, max_history)
+            "movie_id":
+            "title" :
+            "genres" :
+            "rating" :
+            "timestamp"
+        """
+        #these are numpy arrays
         hist_movie_ids, hist_ratings, hist_timestamps = (
             self.user_history.get_history_with_timestamps_before_timestamp(
                 user_id=user_ids,
@@ -725,25 +415,59 @@ class RerankerPromptFormatter:
                 most_recent_first=True,
             )
         )
-        hist_titles, hist_genres = self.movies.get_titles_and_genres(
-            hist_movie_ids)
+        #for padded values, the entries are empty strings
+        hist_titles, hist_genres = self.movies.get_titles_and_genres(hist_movie_ids)
         
-        return self._format_history_items(
-            user_ids,
-            timestamps,
-            hist_movie_ids,
-            hist_ratings,
-            hist_timestamps,
-            hist_titles,
-            hist_genres,
-        )
-    
+        # py03 bindings need each dictionary value to be a 2D array, we'll start with lists
+        batch_history_dict: Dict[str, List[np.ndarray]] = {
+            "movie_id": [],
+            "title": [],
+            "genres": [],
+            "rating": [],
+            "timestamp": []
+        }
+        
+        for b_idx in range(len(user_ids)):
+            q_ts = int(timestamps[b_idx])
+            row_hist_ids = hist_movie_ids[b_idx]
+            
+            i2 = len(row_hist_ids)
+            ## not padding for pyo2 2D narrays because cannot use jagged arrays in numpy
+            # pad_mask = row_hist_ids == self.pad_value
+            # real_hist_idx = (int(np.argmax(pad_mask)) if np.any(pad_mask) else i2)
+            
+            batch_history_dict["movie_id"].append(row_hist_ids[0:i2])
+            batch_history_dict["title"].append(hist_titles[b_idx][0:i2])
+            batch_history_dict["genres"].append(hist_genres[b_idx][0:i2])
+            batch_history_dict["rating"].append(hist_ratings[b_idx][0:i2])
+            batch_history_dict["timestamp"].append(hist_timestamps[b_idx][0:i2])
+            
+        out_dict: Dict[str, np.ndarray] = {k: np.array(v) for k, v in
+                batch_history_dict.items()}
+
+        return out_dict
+
     def _get_candidate_details(
             self,
             candidate_movie_ids: Union[np.ndarray, List[List[int]]],
-            ranker_out_features: int,
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, np.ndarray]:
+        """
+        given a batch of candidate_movie_ids of shape (batch_size*num_candidates) returns a
+        dictionary of their formatted titles and genres.
+        :param candidate_movie_ids: flat array of shape (batch_size * num_candidates)
+        :return: dictionary of the following keys and 2D values of shape (batch_size, num_candidates)
+            "movie_id",
+            "title",
+            "genres",
+        """
+        
         batch_size = len(candidate_movie_ids)
+        
+        batch_dict = {
+            "movie_id" : [],
+            "title" : [],
+            "genres" : [],
+        }
         
         items: List[Dict[str, Any]] = []
         for b_idx in range(batch_size):
@@ -751,10 +475,10 @@ class RerankerPromptFormatter:
             cand_titles, cand_genres = self.movies.get_titles_and_genres(
                 candidate_batch
             )
-            cand_dict = {
-                "movie_id": candidate_batch,
-                "title": self._format_movielens_titles(cand_titles).tolist(),
-                "genres": self._format_movielens_genres(cand_genres).tolist(),
-            }
-            items.append(cand_dict)
-        return items
+            batch_dict["movie_id"].append(candidate_batch)
+            batch_dict["title"].append(cand_titles)
+            batch_dict["genres"].append(cand_genres)
+
+        out_dict = {k : np.array(v) for k, v in batch_dict.items()}
+        
+        return out_dict

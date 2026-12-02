@@ -184,6 +184,7 @@ from movie_lens_reranker.prompts.prompt_helper import (
     Prompt_Type,
     get_yaml_prompt_path,
     load_prompt_yamls,
+    get_yaml_prompt_path_latest
 )
 
 
@@ -357,12 +358,11 @@ class PipelineRunner:
             movie_rec_ts_file_uri=recommendations_timestamps_uri,
         )
         movies_path = os.path.join(data_dir, "movies.parquet")
-        self.movies = Movies(movies_uri=movies_path)
+        self.movies_path = movies_path
 
-        self.movie_tiers, self.movie_offset, self.num_catalog_movies = (
-            read_movie_tiers(os.path.join(data_dir, "movie_tiers.json"))
-        )
-
+        self.movie_tiers_path = os.path.join(data_dir, "movie_tiers.json")
+        self.movie_tiers, self.movie_offset, self.num_catalog_movies = read_movie_tiers(self.movie_tiers_path)
+        
         self.candidate_token_ids: List[int] = [
             self.tokenizer.encode(lbl, add_special_tokens=False)[0]
             for lbl in self.CANDIDATE_LABELS
@@ -1930,8 +1930,9 @@ class PipelineRunner:
                     ratings_uri_dict[k]
                 ):
                     ratings_uri_list.append(ratings_uri_dict[k])
-
-        query_yaml, passages_yaml = load_prompt_yamls(self.yaml_version)
+        
+        query_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.QUERY)
+        passages_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.PASSAGES)
 
         uh = UserHistory(
             ratings_uri_list=ratings_uri_list,
@@ -1941,14 +1942,13 @@ class PipelineRunner:
 
         prompt_formatter = RerankerPromptFormatter(
             user_history=uh,
-            movies=self.movies,
-            query_yaml=query_yaml,
-            passages_yaml=passages_yaml,
+            movies_path=self.movies_path,
+            movie_tiers_path=self.movie_tiers_path,
+            query_yaml_path=query_yaml_path,
+            passages_yaml_path=passages_yaml_path,
             emb_placeholder_token=self.EMB_PLACEHOLDER_TOKEN,
             max_history=self.MAX_PROMPT_HISTORY,
-            top_k=self.NUM_CANDIDATES,
-            movie_tiers=self.movie_tiers,
-            movie_offset=self.movie_offset,
+            num_candidates=self.NUM_CANDIDATES,
         )
 
         if split == SplitName.TEST:
