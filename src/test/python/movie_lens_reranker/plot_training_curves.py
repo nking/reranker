@@ -8,6 +8,30 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import textwrap
+
+epilog = textwrap.dedent(r"""
+    Reads in history metrics and hyperparameters and makes plots of training and validation
+    curves and test point.
+    Writes images to <input-dir>/training_metrics_pngs
+
+    Example Usages:
+      Make sure the reranker conda env is active and cd to the base of the project.
+
+      Write curves for the HPO results and default working directory:
+        python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
+          --plot-hpo-files="true"
+
+      Write curves for the Train results and a given working directory on Kaggle w.r.t. reranker dir:
+        python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
+          --plot-hpo-files="false" \
+          --input-dir="../full/"
+
+    Write curves for the Train results and a local working directory w.r.t. reranker dir:
+        python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
+          --plot-hpo-files="false" \
+          --input-dir="../TMP_RERANKER/TMP03/full"
+""")
 
 def _get_project_dir() -> str:
     cwd = os.getcwd()
@@ -716,30 +740,7 @@ def make_plots(use_hpo:bool, input_dir: str):
 if __name__ == "__main__":
     
     import argparse
-    import textwrap
     
-    epilog = textwrap.dedent(r"""
-        Reads in history metrics and hyperparameters and makes plots of training and validation
-        curves and test point.
-        Writes images to <input-dir>/training_metrics_pngs
-        
-        Example Usages:
-          Make sure the reranker conda env is active and cd to the base of the project.
-
-          Write curves for the HPO results and default working directory:
-            python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
-              --plot-hpo-files="true"
-
-          Write curves for the Train results and a given working directory on Kaggle w.r.t. reranker dir:
-            python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
-              --plot-hpo-files="false" \
-              --input-dir="../full/"
-              
-        Write curves for the Train results and a local working directory w.r.t. reranker dir:
-            python3 src/test/python/movie_lens_reranker/plot_training_curves.py \
-              --plot-hpo-files="false" \
-              --input-dir="../TMP_RERANKER/TMP03/full"
-    """)
     
     parser = argparse.ArgumentParser(
         description="plot training curves flags.",

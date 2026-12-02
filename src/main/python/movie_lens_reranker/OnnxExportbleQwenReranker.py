@@ -87,5 +87,14 @@ class OnnxExportableQwenReranker(nn.Module):
         last_token_idx = inputs_embeds.size(1) - 1
         last_hidden = hidden_states[:, last_token_idx, :]
 
-        cand_logits = self.candidate_head(last_hidden)
-        return torch.log_softmax(cand_logits.float(), dim=-1)
+        cand_logits = self.candidate_head(last_hidden).float()
+        if (
+            self.include_ranker_embeddings
+            and self.projector is not None
+            and hasattr(self.projector, "compute_collab_logits")
+        ):
+            collab_logits = self.projector.compute_collab_logits(
+                ranker_embs.to(dtype=self.projector.weight.dtype)
+            ).float()
+            cand_logits = cand_logits + collab_logits
+        return torch.log_softmax(cand_logits, dim=-1)

@@ -74,12 +74,12 @@ class RerankerPromptFormatter:
         
         self.pyo3prompt_formatter = reranker_prompt.RerankerPromptFormatter(
             movies_path=movies_path,
-            movie_tiers_path = movie_tiers_path,
-            query_yaml_path = query_yaml_path,
-            passages_yaml_path = passages_yaml_path,
-            emb_placeholder_token="<|vision_pad|>",
+            movie_tiers_path=movie_tiers_path,
+            query_yaml_path=query_yaml_path,
+            passages_yaml_path=passages_yaml_path,
+            emb_placeholder_token=emb_placeholder_token,
             max_history=max_history,
-            top_k=num_candidates #num_candidates
+            top_k=num_candidates,
         )
     
     @staticmethod
@@ -303,39 +303,32 @@ class RerankerPromptFormatter:
             user_embeddings_batch = batch["user_embedding"]
             candidate_embeddings_batch = batch["candidate_embeddings"]
             
-            _user_ids = np.asarray(user_ids, dtype=np.int32)
-            _movie_ids = np.asarray(movie_ids, dtype=np.int32)
-            _timestamps = np.asarray(timestamps, dtype=np.int64)
-            
-            #2D arrays for rust py03:
-            history_items: Dict[str, np.ndarray] = self._get_user_history(_user_ids, _timestamps)
-            candidate_items: Dict[str, np.ndarray] = self._get_candidate_details(
-                candidate_ids_batch)
-            
-            cur_batch_size = len(user_ids)
-            num_candidates = len(candidate_ids_batch)//cur_batch_size
-            
-            row_indices = [i for i in range(cur_batch_size)]
-            
+            _user_ids = np.ascontiguousarray(user_ids, dtype=np.int32)
+            _movie_ids = np.ascontiguousarray(movie_ids, dtype=np.int32)
+            _timestamps = np.ascontiguousarray(timestamps, dtype=np.int64)
+
+            # 2D C-contiguous arrays for Rust PyO3 (titles/genres are looked up natively in Rust)
+            history_items: Dict[str, np.ndarray] = self._get_user_history(
+                _user_ids, _timestamps
+            )
+            row_indices = [int(i) for i in indices]
+
             out_dict = self.pyo3prompt_formatter.format_batch(
                 _user_ids,
                 _movie_ids,
                 _timestamps,
-                
-                history_items["movie_id"],
-                np.array(history_items["rating"], dtype=np.float32),
-                history_items["timestamp"],
-                self.user_history.pad_value,
-                
-                np.asarray(candidate_ids_batch, dtype=np.int32),
-                np.asarray(candidate_scores_batch, dtype=np.float32),
-                np.asarray(user_embeddings_batch, dtype=np.float32),
-                np.asarray(candidate_embeddings_batch, dtype=np.float32),
-                
+                np.ascontiguousarray(history_items["movie_id"], dtype=np.int32),
+                np.ascontiguousarray(history_items["rating"], dtype=np.float32),
+                np.ascontiguousarray(history_items["timestamp"], dtype=np.int64),
+                int(self.user_history.pad_value),
+                np.ascontiguousarray(candidate_ids_batch, dtype=np.int32),
+                np.ascontiguousarray(candidate_scores_batch, dtype=np.float32),
+                np.ascontiguousarray(user_embeddings_batch, dtype=np.float32),
+                np.ascontiguousarray(candidate_embeddings_batch, dtype=np.float32),
                 row_indices,
-                seed,
+                int(seed),
+                bool(training),
                 True,
-                True
             )
                 
             """
@@ -406,7 +399,6 @@ class RerankerPromptFormatter:
             "rating" :
             "timestamp"
         """
-        #these are numpy arrays
         hist_movie_ids, hist_ratings, hist_timestamps = (
             self.user_history.get_history_with_timestamps_before_timestamp(
                 user_id=user_ids,
@@ -415,37 +407,11 @@ class RerankerPromptFormatter:
                 most_recent_first=True,
             )
         )
-        #for padded values, the entries are empty strings
-        hist_titles, hist_genres = self.movies.get_titles_and_genres(hist_movie_ids)
-        
-        # py03 bindings need each dictionary value to be a 2D array, we'll start with lists
-        batch_history_dict: Dict[str, List[np.ndarray]] = {
-            "movie_id": [],
-            "title": [],
-            "genres": [],
-            "rating": [],
-            "timestamp": []
+        return {
+            "movie_id": np.ascontiguousarray(hist_movie_ids, dtype=np.int32),
+            "rating": np.ascontiguousarray(hist_ratings, dtype=np.float32),
+            "timestamp": np.ascontiguousarray(hist_timestamps, dtype=np.int64),
         }
-        
-        for b_idx in range(len(user_ids)):
-            q_ts = int(timestamps[b_idx])
-            row_hist_ids = hist_movie_ids[b_idx]
-            
-            i2 = len(row_hist_ids)
-            ## not padding for pyo2 2D narrays because cannot use jagged arrays in numpy
-            # pad_mask = row_hist_ids == self.pad_value
-            # real_hist_idx = (int(np.argmax(pad_mask)) if np.any(pad_mask) else i2)
-            
-            batch_history_dict["movie_id"].append(row_hist_ids[0:i2])
-            batch_history_dict["title"].append(hist_titles[b_idx][0:i2])
-            batch_history_dict["genres"].append(hist_genres[b_idx][0:i2])
-            batch_history_dict["rating"].append(hist_ratings[b_idx][0:i2])
-            batch_history_dict["timestamp"].append(hist_timestamps[b_idx][0:i2])
-            
-        out_dict: Dict[str, np.ndarray] = {k: np.array(v) for k, v in
-                batch_history_dict.items()}
-
-        return out_dict
 
     def _get_candidate_details(
             self,

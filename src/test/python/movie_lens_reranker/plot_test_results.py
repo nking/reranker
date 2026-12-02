@@ -7,6 +7,28 @@ from typing import Any, List
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+import textwrap
+
+epilog = textwrap.dedent(r"""
+    Example Usages:
+      Make sure the reranker conda env is active and cd to the base of the project.
+
+      Write curves for the default input directory:
+        python3 src/test/python/movie_lens_reranker/plot_test_results.py \
+        --input-dir="./bin/full/" \
+        --export-png-dir="./bin/full/"
+
+      Write curves for the Train results and Kaggle input directory w.r.t. reranker dir:
+        python3 src/test/python/movie_lens_reranker/plot_test_results.py \
+          --input-dir="../full/" \
+          --export-png-dir="../full/"
+
+    Write curves for the Train results and a local input directory w.r.t. reranker dir:
+        python3 src/test/python/movie_lens_reranker/plot_test_results.py \
+          --input-dir="../TMP_RERANKER/TMP03/full" \
+          --export-png-dir="../TMP_RERANKER/TMP03/full"
+""")
+
 def _get_project_dir() -> str:
     cwd = os.getcwd()
     head = cwd
@@ -601,27 +623,7 @@ def save_combined_html(figures: List[go.Figure], out_html: Path, title: str) -> 
     
 if __name__ == "__main__":
     import argparse
-    import textwrap
     
-    epilog = textwrap.dedent(r"""
-        Example Usages:
-          Make sure the reranker conda env is active and cd to the base of the project.
-
-          Write curves for the default input directory:
-            python3 src/test/python/movie_lens_reranker/plot_test_results.py \
-            --input-dir="./bin/full/" \
-            --export-png-dir="./bin/full/"
-
-          Write curves for the Train results and Kaggle input directory w.r.t. reranker dir:
-            python3 src/test/python/movie_lens_reranker/plot_test_results.py \
-              --input-dir="../full/" \
-              --export-png-dir="../full/"
-              
-        Write curves for the Train results and a local input directory w.r.t. reranker dir:
-            python3 src/test/python/movie_lens_reranker/plot_test_results.py \
-              --input-dir="../TMP_RERANKER/TMP03/full" \
-              --export-png-dir="../TMP_RERANKER/TMP03/full"
-    """)
     parser = argparse.ArgumentParser(
         description="Plot reranker test metrics, 3A/3B diagnostics, and quantization parity JSONs with Plotly."
     )

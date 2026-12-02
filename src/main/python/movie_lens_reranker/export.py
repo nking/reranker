@@ -60,6 +60,26 @@ def _ensure_peft_torchao_compat() -> None:
             pass
 
 
+class _LegacyLinearNormProjector(nn.Module):
+    """Backwards-compatible loader for earlier single-layer `linear` + `norm` + `scale` checkpoints."""
+
+    def __init__(self, in_features: int, out_features: int, init_scale: float = 0.5):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.linear = nn.Linear(self.in_features, self.out_features)
+        self.norm = nn.LayerNorm(self.out_features)
+        self.scale = nn.Parameter(torch.tensor(float(init_scale)))
+        self._inv_sqrt_d = 1.0 / (max(1, self.out_features) ** 0.5)
+
+    @property
+    def weight(self) -> nn.Parameter:
+        return self.linear.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.linear(x)) * (self.scale * self._inv_sqrt_d)
+
+
 def _build_projector_from_state_dict(
     proj_state: Dict[str, torch.Tensor],
     emb_dim: int,
@@ -67,12 +87,17 @@ def _build_projector_from_state_dict(
     device: Union[str, torch.device] = "cpu",
 ) -> nn.Module:
     """
-    Reconstructs either the normalized `RankerEmbeddingProjector` (`linear.weight`, `norm.*`, `scale`)
-    or a legacy bare `nn.Linear` (`weight`, `bias`) checkpoint transparently.
+    Reconstructs the interaction-MLP `RankerEmbeddingProjector` (`fc1.weight`, `fc2.weight`, ...),
+    previous linear+LayerNorm checkpoints (`linear.weight`), or legacy bare `nn.Linear` checkpoints.
     """
     float_state = {k: v.detach().cpu().float() for k, v in proj_state.items()}
-    if "linear.weight" in float_state:
-        projector: nn.Module = RankerEmbeddingProjector(emb_dim, hidden_size)
+    if "fc1.weight" in float_state:
+        hidden_dim = int(float_state["fc1.weight"].shape[0])
+        projector: nn.Module = RankerEmbeddingProjector(
+            emb_dim, hidden_size, hidden_dim=hidden_dim
+        )
+    elif "linear.weight" in float_state:
+        projector = _LegacyLinearNormProjector(emb_dim, hidden_size)
     else:
         projector = nn.Linear(emb_dim, hidden_size, dtype=torch.float32)
     projector.load_state_dict(float_state)
@@ -390,7 +415,7 @@ def _convert_onnx_fp32_to_fp16(
     }
     softmax_input_nodes = set()
     for node in fp32_model.graph.node:
-        if node.op_type == "Softmax":
+        if node.op_type in ("Softmax", "LogSoftmax"):
             for inp in node.input:
                 prod = producer_by_output.get(inp)
                 if prod is not None and prod.op_type == "Add":
@@ -827,28 +852,27 @@ def _quantize_onnx_model(
 
         is_w8 = mode in w8_dynamic_modes + w8_static_modes
 
-        # Keep projector, candidate_head, boundary layers, attention MatMuls, and
-        # outlier-heavy SwiGLU `down_proj` nodes in full precision for all W8A8 modes.
-        # Keep projector, candidate_head, boundary layers (0 and last), and (for W8A8)
-        # outlier-heavy SwiGLU `down_proj` + attention MatMuls in higher precision.
+        # Keep projector, candidate_head, and boundary layers (0 and last) out of low-bit
+        # quantization; for W8A8 also keep SwiGLU `down_proj` and attention MatMuls in FP32.
+        fp32_head_nodes = []
         excluded_nodes = []
         for node in model_proto.graph.node:
             node_lower = node.name.lower()
-            if (
-                    "projector" in node.name
-                    or "candidate_head" in node.name
-                    or "layers.0/" in node.name
-                    or (
-                    last_layer_tag is not None and last_layer_tag in node.name)
+            if "projector" in node.name or "candidate_head" in node.name:
+                fp32_head_nodes.append(node.name)
+                excluded_nodes.append(node.name)
+            elif (
+                "layers.0/" in node.name
+                or (last_layer_tag is not None and last_layer_tag in node.name)
             ):
                 excluded_nodes.append(node.name)
             elif is_w8 and (
-                    "down_proj" in node_lower
-                    or (
-                            node.op_type == "MatMul"
-                            and "self_attn" in node_lower
-                            and "proj" not in node_lower
-                    )
+                "down_proj" in node_lower
+                or (
+                    node.op_type == "MatMul"
+                    and "self_attn" in node_lower
+                    and "proj" not in node_lower
+                )
             ):
                 excluded_nodes.append(node.name)
 
@@ -861,8 +885,9 @@ def _quantize_onnx_model(
                     _log_export(
                         "  Converting backbone to FP16 before 4-bit quantization (true W4A16)..."
                     )
+                    # Keep boundary layers in fast FP16 while protecting projector/head in FP32
                     model_for_nbits = _convert_onnx_fp32_to_fp16(
-                        model_proto, node_block_list=excluded_nodes
+                        model_proto, node_block_list=fp32_head_nodes
                     )
                     del model_proto
                     gc.collect()
@@ -873,7 +898,7 @@ def _quantize_onnx_model(
                     model=model_for_nbits,
                     bits=4,
                     block_size=32,
-                    is_symmetric=True,
+                    is_symmetric=False,
                     nodes_to_exclude=excluded_nodes,
                 )
                 quantizer.process()

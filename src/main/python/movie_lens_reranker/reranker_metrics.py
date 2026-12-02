@@ -91,6 +91,7 @@ def compute_composite_reranker_metrics(
 
     if n_preds == 0:
         return {
+            f"balanced_ndcg@{top_k}": 0.0,
             f"composite_ndcg@{top_k}": 0.0,
             ndcg_key: 0.0,
             mrr_key: 0.0,
@@ -192,9 +193,12 @@ def compute_composite_reranker_metrics(
     else:
         composite_ndcg = float(overall_res[ndcg_key]) * total_target_weight
 
+    overall_ndcg_val = float(overall_res[ndcg_key])
+    balanced_ndcg = 0.5 * overall_ndcg_val + 0.5 * float(composite_ndcg)
     return {
+        f"balanced_ndcg@{top_k}": float(balanced_ndcg),
         f"composite_ndcg@{top_k}": float(composite_ndcg),
-        ndcg_key: float(overall_res[ndcg_key]),
+        ndcg_key: overall_ndcg_val,
         mrr_key: float(overall_res[mrr_key]),
         recall_key: float(overall_res[recall_key]),
         prec_k_key: float(overall_res[prec_k_key]),
@@ -428,6 +432,7 @@ def compute_interaction_and_calibration_diagnostics(
                 tier_weights=tier_weights,
             )
             lift_keys = [
+                f"balanced_ndcg@{top_k}",
                 f"composite_ndcg@{top_k}",
                 f"ndcg@{top_k}",
                 f"mrr@{top_k}",

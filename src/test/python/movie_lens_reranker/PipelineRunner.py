@@ -239,8 +239,10 @@ class PipelineRunner:
         else:
             self.DTYPE = torch.float32
 
-        # Metric used for EarlyStoppingCallback, checkpoint selection, and Optuna HPO
-        self.PRIMARY_METRIC_NAME = f"composite_ndcg@{self.EVAL_TOP_K}"
+        # Metric used for EarlyStoppingCallback, checkpoint selection, and Optuna HPO:
+        # 0.5 * overall NDCG@K + 0.5 * tier-weighted Composite_NDCG@K so a model cannot
+        # win by collapsing to near-random on Head items while getting noisy Tail luck.
+        self.PRIMARY_METRIC_NAME = f"balanced_ndcg@{self.EVAL_TOP_K}"
         self.EVAL_PRIMARY_METRIC_NAME = f"eval_{self.PRIMARY_METRIC_NAME}"
 
         meta_file = os.path.join(
@@ -256,10 +258,16 @@ class PipelineRunner:
             ranker_metadata_dict["tier_weights"]
         )
         self.IPW_TIER_LOSS_WEIGHTS: Tuple[float, float, float] = (
-            0.333,
-            0.333,
-            0.333,
+            0.85,
+            1.10,
+            1.35,
         )
+        self.FOCAL_GAMMA: float = 0.0
+        self.LISTWISE_LOSS_ALPHA: float = 0.85
+        self.DISTILL_ALPHA: float = 0.10
+        self.DISTILL_TEMPERATURE: float = 1.0
+        self.PROJECTOR_LR_MULT: float = 5.0
+        self.COLLAB_INIT_SCALE: float = 3.0
         self.NUM_CATALOG_USERS = ranker_metadata_dict["num_users"]
         self.RANKER_OUT_FEATURES = ranker_metadata_dict["out_dim"]
 
@@ -569,7 +577,7 @@ class PipelineRunner:
                 epochs = 2 if is_hpo else 3
                 evals_per_epoch = 4
                 n_trials = 3
-                early_stopping_patience = 3
+                early_stopping_patience = 5
             else:
                 train_batch_size = 4
                 eval_batch_size = 8
@@ -940,11 +948,15 @@ class PipelineRunner:
             emb_token_id=self.emb_token_id,
             candidate_token_ids=self.candidate_token_ids,
             tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
+            focal_gamma=self.FOCAL_GAMMA,
+            listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
             eval_top_k=self.EVAL_TOP_K,
             eval_tier_weights=self.TIER_WEIGHTS,
-            distill_alpha=0.05,
-            distill_temperature=2.0,
+            distill_alpha=self.DISTILL_ALPHA,
+            distill_temperature=self.DISTILL_TEMPERATURE,
             emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.0)),
+            collab_init_scale=self.COLLAB_INIT_SCALE,
+            projector_lr_mult=self.PROJECTOR_LR_MULT,
         )
 
         assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -1120,13 +1132,14 @@ class PipelineRunner:
                         "lora_dropout", 0.0, 0.1, step=0.05
                     ),
                     "learning_rate": trial.suggest_float(
-                        "learning_rate", 1.5e-4, 5e-4, log=True
+                        "learning_rate", 1.0e-4, 4.0e-4, log=True
                     ),
                     "weight_decay": trial.suggest_float(
-                        "weight_decay", 0.0, 0.1
+                        "weight_decay", 0.0, 0.05
                     ),
-                    "emb_dropout_prob": trial.suggest_float("emb_dropout_prob",
-                        0.0, 0.35, step=0.05),
+                    "emb_dropout_prob": trial.suggest_float(
+                        "emb_dropout_prob", 0.0, 0.15, step=0.05
+                    ),
                 }
             else:
                 sampled_params = {}
@@ -1198,11 +1211,15 @@ class PipelineRunner:
                 emb_token_id=self.emb_token_id,
                 candidate_token_ids=self.candidate_token_ids,
                 tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
+                focal_gamma=self.FOCAL_GAMMA,
+                listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
                 eval_top_k=self.EVAL_TOP_K,
                 eval_tier_weights=self.TIER_WEIGHTS,
-                distill_alpha=0.05,
-                distill_temperature=2.0,
+                distill_alpha=self.DISTILL_ALPHA,
+                distill_temperature=self.DISTILL_TEMPERATURE,
                 emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.0)),
+                collab_init_scale=self.COLLAB_INIT_SCALE,
+                projector_lr_mult=self.PROJECTOR_LR_MULT,
             )
 
             assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -2126,12 +2143,25 @@ class PipelineRunner:
             cand_token_tensor = torch.tensor(
                 self.candidate_token_ids, device=device
             )
-            pt_log_probs0 = (
-                torch.log_softmax(
-                    pt_out0.logits[0, -1, cand_token_tensor].float(), dim=-1
+            pt_cand_logits0 = pt_out0.logits[0, -1, cand_token_tensor].float()
+            if include_ranker_embeddings:
+                proj_mod = getattr(
+                    trained_trainer._unwrap_model(trained_model),
+                    "ranker_emb_projector",
+                    getattr(trained_trainer, "ranker_emb_projector", None),
                 )
-                .cpu()
-                .numpy()
+                if proj_mod is not None and hasattr(
+                    proj_mod, "compute_collab_logits"
+                ):
+                    pt_cand_logits0 = pt_cand_logits0 + proj_mod.compute_collab_logits(
+                        torch.tensor(
+                            ranker_embs_np[0:1],
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                    )[0].float()
+            pt_log_probs0 = (
+                torch.log_softmax(pt_cand_logits0, dim=-1).cpu().numpy()
             )
 
         if not self.use_qlora_4bit:
@@ -2279,10 +2309,13 @@ class PipelineRunner:
             "eval_top_k": self.EVAL_TOP_K,
             "num_catalog_movies": self.num_catalog_movies,
             "num_catalog_users": self.NUM_CATALOG_USERS,
-            "focal_gamma": 2.0,
-            "listwise_loss_alpha": 0.50,
-            "distill_alpha": 0.05,
-            "distill_temperature": 2.0,
+            "primary_metric_name": self.PRIMARY_METRIC_NAME,
+            "focal_gamma": self.FOCAL_GAMMA,
+            "listwise_loss_alpha": self.LISTWISE_LOSS_ALPHA,
+            "distill_alpha": self.DISTILL_ALPHA,
+            "distill_temperature": self.DISTILL_TEMPERATURE,
+            "projector_lr_mult": self.PROJECTOR_LR_MULT,
+            "collab_init_scale": self.COLLAB_INIT_SCALE,
             "tier_weights": list(self.TIER_WEIGHTS),
             "ipw_tier_loss_weights": list(self.IPW_TIER_LOSS_WEIGHTS),
             "per_device_train_batch_size": sched["train_batch_size"],
@@ -2716,7 +2749,8 @@ class PipelineRunner:
             print(
                 f"[Test Phase ({variant_name})] Completed in {elapsed_var:.2f}s "
                 f"({ms_per_example:.2f} ms/query) -> "
-                f"Composite_NDCG@{self.EVAL_TOP_K}={variant_metrics[self.PRIMARY_METRIC_NAME]:.4f}, "
+                f"Balanced_NDCG@{self.EVAL_TOP_K}={variant_metrics[f'balanced_ndcg@{self.EVAL_TOP_K}']:.4f}, "
+                f"Composite_NDCG@{self.EVAL_TOP_K}={variant_metrics[f'composite_ndcg@{self.EVAL_TOP_K}']:.4f}, "
                 f"NDCG@{self.EVAL_TOP_K}={variant_metrics[f'ndcg@{self.EVAL_TOP_K}']:.4f}, "
                 f"MRR@{self.EVAL_TOP_K}={variant_metrics[f'mrr@{self.EVAL_TOP_K}']:.4f}",
                 flush=True,
@@ -2834,7 +2868,8 @@ class PipelineRunner:
                 )
                 print(
                     f"  - {variant_name:<18} | n={entry['num_examples']:<6} | "
-                    f"Composite_NDCG@{self.EVAL_TOP_K}={comp_val:.4f}{delta_str} | "
+                    f"Balanced_NDCG@{self.EVAL_TOP_K}={comp_val:.4f}{delta_str} | "
+                    f"Composite_NDCG@{self.EVAL_TOP_K}={m[f'composite_ndcg@{self.EVAL_TOP_K}']:.4f} | "
                     f"NDCG@{self.EVAL_TOP_K}={m[f'ndcg@{self.EVAL_TOP_K}']:.4f} | "
                     f"MRR@{self.EVAL_TOP_K}={m[f'mrr@{self.EVAL_TOP_K}']:.4f} | "
                     f"{entry['ms_per_example']:.2f} ms/query",
