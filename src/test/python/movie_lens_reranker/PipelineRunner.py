@@ -240,9 +240,9 @@ class PipelineRunner:
             self.DTYPE = torch.float32
 
         # Metric used for EarlyStoppingCallback, checkpoint selection, and Optuna HPO:
-        # 0.5 * overall NDCG@K + 0.5 * tier-weighted Composite_NDCG@K so a model cannot
-        # win by collapsing to near-random on Head items while getting noisy Tail luck.
-        self.PRIMARY_METRIC_NAME = f"balanced_ndcg@{self.EVAL_TOP_K}"
+        # Use overall NDCG@K across all 2,048 natural-hit Val rows (avoids rolling back
+        # converged checkpoints due to variance on ~11 natural Tail Val queries).
+        self.PRIMARY_METRIC_NAME = f"ndcg@{self.EVAL_TOP_K}"
         self.EVAL_PRIMARY_METRIC_NAME = f"eval_{self.PRIMARY_METRIC_NAME}"
 
         meta_file = os.path.join(
@@ -263,9 +263,10 @@ class PipelineRunner:
             1.35,
         )
         self.FOCAL_GAMMA: float = 0.0
-        self.LISTWISE_LOSS_ALPHA: float = 0.80
-        self.DISTILL_ALPHA: float = 0.15
+        self.LISTWISE_LOSS_ALPHA: float = 0.90
+        self.DISTILL_ALPHA: float = 0.0
         self.DISTILL_TEMPERATURE: float = 1.0
+        self.SLOT_BALANCE_ALPHA: float = 0.25
         self.PROJECTOR_LR_MULT: float = 5.0
         self.COLLAB_INIT_SCALE: float = 0.0
         self.FILTER_NATURAL_HITS_TRAIN_VAL: bool = True
@@ -575,10 +576,10 @@ class PipelineRunner:
                 train_batch_size = 4
                 eval_batch_size = 4
                 grad_accum = 8
-                epochs = 2 if is_hpo else 3
+                epochs = 3
                 evals_per_epoch = 4
-                n_trials = 3
-                early_stopping_patience = 5
+                n_trials = 2
+                early_stopping_patience = 6
             else:
                 train_batch_size = 4
                 eval_batch_size = 8
@@ -955,7 +956,8 @@ class PipelineRunner:
             eval_tier_weights=self.TIER_WEIGHTS,
             distill_alpha=self.DISTILL_ALPHA,
             distill_temperature=self.DISTILL_TEMPERATURE,
-            emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.0)),
+            slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
+            emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.2)),
             collab_init_scale=self.COLLAB_INIT_SCALE,
             projector_lr_mult=self.PROJECTOR_LR_MULT,
         )
@@ -1133,13 +1135,13 @@ class PipelineRunner:
                         "lora_dropout", 0.0, 0.1, step=0.05
                     ),
                     "learning_rate": trial.suggest_float(
-                        "learning_rate", 1.0e-4, 4.0e-4, log=True
+                        "learning_rate", 1.2e-4, 2.8e-4, log=True
                     ),
                     "weight_decay": trial.suggest_float(
                         "weight_decay", 0.0, 0.05
                     ),
                     "emb_dropout_prob": trial.suggest_float(
-                        "emb_dropout_prob", 0.0, 0.15, step=0.05
+                        "emb_dropout_prob", 0.15, 0.30, step=0.05
                     ),
                 }
             else:
@@ -1218,7 +1220,8 @@ class PipelineRunner:
                 eval_tier_weights=self.TIER_WEIGHTS,
                 distill_alpha=self.DISTILL_ALPHA,
                 distill_temperature=self.DISTILL_TEMPERATURE,
-                emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.0)),
+                slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
+                emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.2)),
                 collab_init_scale=self.COLLAB_INIT_SCALE,
                 projector_lr_mult=self.PROJECTOR_LR_MULT,
             )
@@ -1822,6 +1825,7 @@ class PipelineRunner:
             dataloader_pin_memory=self.USE_CUDA,
             dataloader_num_workers=2 if self.USE_CUDA else 0,
             learning_rate=learning_rate,
+            lr_scheduler_type="cosine",
             weight_decay=weight_decay,
             warmup_steps=warmup_steps,
             max_grad_norm=1.0,
@@ -2164,16 +2168,20 @@ class PipelineRunner:
                     "ranker_emb_projector",
                     getattr(trained_trainer, "ranker_emb_projector", None),
                 )
-                if proj_mod is not None and hasattr(
-                    proj_mod, "compute_collab_logits"
-                ):
-                    pt_cand_logits0 = pt_cand_logits0 + proj_mod.compute_collab_logits(
-                        torch.tensor(
-                            ranker_embs_np[0:1],
-                            dtype=torch.float32,
-                            device=device,
+                if proj_mod is not None:
+                    if hasattr(proj_mod, "compute_collab_logits"):
+                        pt_cand_logits0 = pt_cand_logits0 + proj_mod.compute_collab_logits(
+                            torch.tensor(
+                                ranker_embs_np[0:1],
+                                dtype=torch.float32,
+                                device=device,
+                            )
+                        )[0].float()
+                    if hasattr(proj_mod, "compute_slot_bias"):
+                        pt_cand_logits0 = (
+                            pt_cand_logits0
+                            + proj_mod.compute_slot_bias().to(device=device).float()
                         )
-                    )[0].float()
             pt_log_probs0 = (
                 torch.log_softmax(pt_cand_logits0, dim=-1).cpu().numpy()
             )
@@ -2328,6 +2336,8 @@ class PipelineRunner:
             "listwise_loss_alpha": self.LISTWISE_LOSS_ALPHA,
             "distill_alpha": self.DISTILL_ALPHA,
             "distill_temperature": self.DISTILL_TEMPERATURE,
+            "slot_balance_alpha": self.SLOT_BALANCE_ALPHA,
+            "lr_scheduler_type": "cosine",
             "projector_lr_mult": self.PROJECTOR_LR_MULT,
             "collab_init_scale": self.COLLAB_INIT_SCALE,
             "filter_natural_hits_train_val": self.FILTER_NATURAL_HITS_TRAIN_VAL,
@@ -2896,9 +2906,9 @@ class PipelineRunner:
                 )
                 print(
                     f"  - {variant_name:<18} | n={entry['num_examples']:<6} | "
-                    f"Balanced_NDCG@{self.EVAL_TOP_K}={comp_val:.4f}{delta_str} | "
+                    f"NDCG@{self.EVAL_TOP_K}={m[f'ndcg@{self.EVAL_TOP_K}']:.4f}{delta_str} | "
+                    f"Balanced_NDCG@{self.EVAL_TOP_K}={m[f'balanced_ndcg@{self.EVAL_TOP_K}']:.4f} | "
                     f"Composite_NDCG@{self.EVAL_TOP_K}={m[f'composite_ndcg@{self.EVAL_TOP_K}']:.4f} | "
-                    f"NDCG@{self.EVAL_TOP_K}={m[f'ndcg@{self.EVAL_TOP_K}']:.4f} | "
                     f"MRR@{self.EVAL_TOP_K}={m[f'mrr@{self.EVAL_TOP_K}']:.4f} | "
                     f"{entry['ms_per_example']:.2f} ms/query",
                     flush=True,

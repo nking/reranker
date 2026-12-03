@@ -80,6 +80,54 @@ class _LegacyLinearNormProjector(nn.Module):
         return self.norm(self.linear(x)) * (self.scale * self._inv_sqrt_d)
 
 
+class _LegacyCosineInteractionProjector(nn.Module):
+    """Backwards-compatible loader for v2/v3 checkpoints using `collab_scale * cos_sim`."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        hidden_dim: int = 256,
+        init_scale: float = 0.5,
+        init_collab_scale: float = 0.0,
+    ):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.hidden_dim = int(hidden_dim)
+        self.fc1 = nn.Linear(4 * self.in_features + 1, self.hidden_dim)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(self.hidden_dim, self.out_features)
+        self.norm = nn.LayerNorm(self.out_features)
+        self.scale = nn.Parameter(torch.tensor(float(init_scale)))
+        self.collab_scale = nn.Parameter(torch.tensor(float(init_collab_scale)))
+        self._inv_sqrt_d = 1.0 / (max(1, self.out_features) ** 0.5)
+
+    @property
+    def weight(self) -> nn.Parameter:
+        return self.fc2.weight
+
+    def compute_collab_logits(self, x: torch.Tensor) -> torch.Tensor:
+        u = x[:, 0:1, :]
+        c = x[:, 1:, :]
+        u_norm = torch.sqrt((u * u).sum(dim=-1, keepdim=True) + 1e-8)
+        c_norm = torch.sqrt((c * c).sum(dim=-1, keepdim=True) + 1e-8)
+        cos_sim = ((c / c_norm) * (u / u_norm)).sum(dim=-1)
+        return cos_sim * self.collab_scale
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        u = x[:, 0:1, :]
+        u_broad = u.expand_as(x)
+        u_norm = torch.sqrt((u * u).sum(dim=-1, keepdim=True) + 1e-8)
+        x_norm = torch.sqrt((x * x).sum(dim=-1, keepdim=True) + 1e-8)
+        cos_sim = ((x / x_norm) * (u / u_norm)).sum(dim=-1, keepdim=True)
+        feats = torch.cat(
+            [x, u_broad, x * u_broad, torch.abs(x - u_broad), cos_sim], dim=-1
+        )
+        h = self.fc2(self.act(self.fc1(feats)))
+        return self.norm(h) * (self.scale * self._inv_sqrt_d)
+
+
 def _build_projector_from_state_dict(
     proj_state: Dict[str, torch.Tensor],
     emb_dim: int,
@@ -87,13 +135,26 @@ def _build_projector_from_state_dict(
     device: Union[str, torch.device] = "cpu",
 ) -> nn.Module:
     """
-    Reconstructs the interaction-MLP `RankerEmbeddingProjector` (`fc1.weight`, `fc2.weight`, ...),
-    previous linear+LayerNorm checkpoints (`linear.weight`), or legacy bare `nn.Linear` checkpoints.
+    Reconstructs:
+      - Current DeepSets + slot_bias `RankerEmbeddingProjector` (`collab_head.weight`)
+      - Previous cosine-skip interaction checkpoints (`fc1.weight` + `collab_scale`)
+      - Earlier linear+LayerNorm checkpoints (`linear.weight`)
+      - Legacy bare `nn.Linear` checkpoints
     """
     float_state = {k: v.detach().cpu().float() for k, v in proj_state.items()}
-    if "fc1.weight" in float_state:
+    if "collab_head.weight" in float_state:
         hidden_dim = int(float_state["fc1.weight"].shape[0])
+        num_cands = (
+            int(float_state["slot_bias"].shape[0])
+            if "slot_bias" in float_state
+            else 20
+        )
         projector: nn.Module = RankerEmbeddingProjector(
+            emb_dim, hidden_size, hidden_dim=hidden_dim, num_candidates=num_cands
+        )
+    elif "fc1.weight" in float_state:
+        hidden_dim = int(float_state["fc1.weight"].shape[0])
+        projector = _LegacyCosineInteractionProjector(
             emb_dim, hidden_size, hidden_dim=hidden_dim
         )
     elif "linear.weight" in float_state:
@@ -409,17 +470,26 @@ def _convert_onnx_fp32_to_fp16(
     default_blocked = list(getattr(ort_fp16, "DEFAULT_OP_BLOCK_LIST", []))
     op_block_list = list(dict.fromkeys(default_blocked + extra_blocked_ops))
 
-    # Identify mask-addition nodes directly feeding Softmax so Add + Softmax stay in FP32 together
+    # Identify Add nodes feeding Softmax/LogSoftmax (including chained `cand + collab + slot_bias`
+    # residual additions before LogSoftmax) so they stay continuously in FP32.
     producer_by_output = {
         out: node for node in fp32_model.graph.node for out in node.output
     }
     softmax_input_nodes = set()
     for node in fp32_model.graph.node:
         if node.op_type in ("Softmax", "LogSoftmax"):
-            for inp in node.input:
+            stack = list(node.input)
+            while stack:
+                inp = stack.pop()
                 prod = producer_by_output.get(inp)
-                if prod is not None and prod.op_type == "Add":
+                if (
+                    prod is not None
+                    and prod.op_type == "Add"
+                    and prod.name not in softmax_input_nodes
+                ):
                     softmax_input_nodes.add(prod.name)
+                    if node.op_type == "LogSoftmax":
+                        stack.extend(prod.input)
 
     blocked_nodes = list(node_block_list or [])
     blocked_set = set(blocked_nodes)

@@ -56,10 +56,17 @@ class OnnxExportableQwenReranker(nn.Module):
     ) -> torch.Tensor:                 # float32 [batch_size, top_k] log-probabilities
         inputs_embeds = self.backbone.embed_tokens(input_ids)
 
+        collab_logits: Optional[torch.Tensor] = None
         if self.include_ranker_embeddings and self.projector is not None:
-            projected = self.projector(
-                ranker_embs.to(dtype=self.projector.weight.dtype)
-            ).to(dtype=inputs_embeds.dtype)
+            embs_in = ranker_embs.to(dtype=self.projector.weight.dtype)
+            if hasattr(self.projector, "forward_with_collab"):
+                projected_fp, collab_fp = self.projector.forward_with_collab(embs_in)
+                projected = projected_fp.to(dtype=inputs_embeds.dtype)
+                collab_logits = collab_fp.float()
+            else:
+                projected = self.projector(embs_in).to(dtype=inputs_embeds.dtype)
+                if hasattr(self.projector, "compute_collab_logits"):
+                    collab_logits = self.projector.compute_collab_logits(embs_in).float()
 
             # Loop-free ONNX-traceable replacement of `<|vision_pad|>` token positions
             mask = input_ids == self.emb_token_id
@@ -88,13 +95,12 @@ class OnnxExportableQwenReranker(nn.Module):
         last_hidden = hidden_states[:, last_token_idx, :]
 
         cand_logits = self.candidate_head(last_hidden).float()
+        if collab_logits is not None:
+            cand_logits = cand_logits + collab_logits
         if (
             self.include_ranker_embeddings
             and self.projector is not None
-            and hasattr(self.projector, "compute_collab_logits")
+            and hasattr(self.projector, "compute_slot_bias")
         ):
-            collab_logits = self.projector.compute_collab_logits(
-                ranker_embs.to(dtype=self.projector.weight.dtype)
-            ).float()
-            cand_logits = cand_logits + collab_logits
+            cand_logits = cand_logits + self.projector.compute_slot_bias().float().unsqueeze(0)
         return torch.log_softmax(cand_logits, dim=-1)

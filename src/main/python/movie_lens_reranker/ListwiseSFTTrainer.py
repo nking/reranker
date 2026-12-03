@@ -11,13 +11,16 @@ from movie_lens_reranker.Callbacks import LayerDiagnosticsCallback
 
 class RankerEmbeddingProjector(nn.Module):
     """
-    Interaction-aware Stage-2 GATv2 embedding projector + learnable collaborative logit skip:
-      1. Builds explicit user-candidate interaction features `[x_i, u, x_i * u, |x_i - u|, cos(u, x_i)]`
-         from `ranker_embs` (`[B, 1 + K, D]`, slot 0 = user, slots 1..K = candidates) and projects
-         them via a 2-layer SiLU MLP + LayerNorm into Qwen's hidden dimension (~0.5 L2 norm at init).
-      2. Exposes `compute_collab_logits(x)` returning `collab_scale * cos_sim(u, c_i)` (`[B, K]`)
-         so the reranker starts with Stage-2's collaborative ranking geometry and learns semantic
-         plus Torso/Tail refinements on top without changing ONNX/Triton I/O signatures.
+    Interaction-aware Stage-2 GATv2 embedding projector + permutation-equivariant
+    DeepSets collaborative scoring head + learnable per-slot letter-bias calibration:
+      1. Builds user-candidate interaction features `[x_i, u, x_i * u, |x_i - u|, cos(u, x_i)]`
+         through `fc1 -> SiLU` (`[B, 1 + K, hidden_dim]`) and projects them via
+         `fc2 -> LayerNorm * scale` into Qwen's hidden dimension (~0.5 L2 norm at init).
+      2. Scores candidates directly via a permutation-equivariant DeepSets head
+         `collab_head([h_cand, h_cand - mean(h_cand)])` (zero-centered across the K slots),
+         giving `fc1` direct gradients from Step 1 with zero positional or letter bias.
+      3. Exposes a zero-centered learnable `slot_bias` (`[K]`) to cancel Qwen2.5's frozen
+         `lm_head` static letter priors (`A`..`T`) without changing ONNX/Triton I/O signatures.
     """
 
     def __init__(
@@ -25,20 +28,26 @@ class RankerEmbeddingProjector(nn.Module):
         in_features: int,
         out_features: int,
         hidden_dim: int = 256,
+        num_candidates: int = 20,
         init_scale: float = 0.5,
-        init_collab_scale: float = 3.0,
+        init_collab_scale: float = 0.0,
     ):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.hidden_dim = int(hidden_dim)
+        self.num_candidates = int(num_candidates)
         interaction_dim = 4 * self.in_features + 1
         self.fc1 = nn.Linear(interaction_dim, self.hidden_dim)
         self.act = nn.SiLU()
         self.fc2 = nn.Linear(self.hidden_dim, self.out_features)
         self.norm = nn.LayerNorm(self.out_features)
         self.scale = nn.Parameter(torch.tensor(float(init_scale)))
-        self.collab_scale = nn.Parameter(torch.tensor(float(init_collab_scale)))
+        # Permutation-equivariant DeepSets scoring head over [h_cand, h_cand - slate_mean]
+        self.collab_head = nn.Linear(2 * self.hidden_dim, 1, bias=False)
+        nn.init.normal_(self.collab_head.weight, mean=0.0, std=1e-2)
+        # Learnable per-slot calibration bias canceling frozen lm_head letter priors ('A'..'T')
+        self.slot_bias = nn.Parameter(torch.zeros(self.num_candidates))
         self._inv_sqrt_d = 1.0 / math.sqrt(max(1, self.out_features))
 
     @property
@@ -46,16 +55,7 @@ class RankerEmbeddingProjector(nn.Module):
         """Exposes output projection weight for gradient hooks, dtype checks, and LayerDiagnosticsCallback."""
         return self.fc2.weight
 
-    def compute_collab_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """Computes loop-free, ONNX-traceable `collab_scale * cos_sim(u, c_i)` of shape `[B, K]`."""
-        u = x[:, 0:1, :]
-        c = x[:, 1:, :]
-        u_norm = torch.sqrt((u * u).sum(dim=-1, keepdim=True) + 1e-8)
-        c_norm = torch.sqrt((c * c).sum(dim=-1, keepdim=True) + 1e-8)
-        cos_sim = ((c / c_norm) * (u / u_norm)).sum(dim=-1)
-        return cos_sim * self.collab_scale
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _encode_interactions(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, 1 + K, D] where slot 0 is the user embedding and slots 1..K are candidate embeddings
         u = x[:, 0:1, :]
         u_broad = u.expand_as(x)
@@ -65,10 +65,38 @@ class RankerEmbeddingProjector(nn.Module):
         feats = torch.cat(
             [x, u_broad, x * u_broad, torch.abs(x - u_broad), cos_sim], dim=-1
         )
-        h = self.fc2(self.act(self.fc1(feats)))
+        return self.act(self.fc1(feats))
+
+    def _collab_from_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        h_cand = h[:, 1:, :]
+        h_mean = h_cand.mean(dim=1, keepdim=True)
+        h_ctx = torch.cat([h_cand, h_cand - h_mean], dim=-1)
+        raw = self.collab_head(h_ctx).squeeze(-1)
+        # Zero-centering makes the head softmax-shift-invariant and strictly 0.0 when x == 0
+        return raw - raw.mean(dim=-1, keepdim=True)
+
+    def compute_collab_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Computes permutation-equivariant, zero-centered collaborative logits `[B, K]`."""
+        return self._collab_from_hidden(self._encode_interactions(x))
+
+    def compute_slot_bias(self) -> torch.Tensor:
+        """Returns zero-centered per-slot calibration bias `[K]`."""
+        return self.slot_bias - self.slot_bias.mean()
+
+    def forward_with_collab(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Computes projected embeddings `[B, 1+K, H_llm]` and collab logits `[B, K]` in one pass."""
+        h = self._encode_interactions(x)
+        proj = self.norm(self.fc2(h)) * (self.scale * self._inv_sqrt_d)
+        collab = self._collab_from_hidden(h)
+        return proj, collab
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self._encode_interactions(x)
         # LayerNorm output has L2 norm ~ sqrt(out_features); dividing by sqrt(out_features)
         # makes |self.scale| directly equal the projected vector L2 norm (~0.5 at init).
-        return self.norm(h) * (self.scale * self._inv_sqrt_d)
+        return self.norm(self.fc2(h)) * (self.scale * self._inv_sqrt_d)
 
 
 class ListwiseSFTTrainer(SFTTrainer):
@@ -94,9 +122,11 @@ class ListwiseSFTTrainer(SFTTrainer):
         candidate_token_ids: Optional[List[int]] = None,
         tier_loss_weights: Tuple[float, float, float] = (0.85, 1.10, 1.35),
         focal_gamma: float = 0.0,
-        listwise_loss_alpha: float = 0.85,
-        distill_alpha: float = 0.10,
+        listwise_loss_alpha: float = 0.90,
+        distill_alpha: float = 0.0,
         distill_temperature: float = 1.0,
+        slot_balance_alpha: float = 0.25,
+        slot_balance_ema_beta: float = 0.05,
         eval_top_k: int = 5,
         eval_tier_weights: Tuple[float, float, float] = (0.28, 0.34, 0.38),
         emb_dropout_prob: float = 0.0,
@@ -119,6 +149,8 @@ class ListwiseSFTTrainer(SFTTrainer):
         self.listwise_loss_alpha = float(listwise_loss_alpha)
         self.distill_alpha = float(distill_alpha)
         self.distill_temperature = float(distill_temperature)
+        self.slot_balance_alpha = float(slot_balance_alpha)
+        self.slot_balance_ema_beta = min(0.5, max(1e-3, float(slot_balance_ema_beta)))
         self.eval_top_k = int(eval_top_k)
         self.eval_tier_weights = eval_tier_weights
         self.emb_dropout_prob = min(1.0, max(0.0, float(emb_dropout_prob)))
@@ -133,6 +165,10 @@ class ListwiseSFTTrainer(SFTTrainer):
         self._projector_init_weight: Optional[torch.Tensor] = None
         self._last_proj_emb_norm: Optional[float] = None
         self._last_text_emb_norm: Optional[float] = None
+        n_cands_init = len(candidate_token_ids) if candidate_token_ids else 20
+        self._running_slot_probs: torch.Tensor = torch.full(
+            (n_cands_init,), 1.0 / float(max(1, n_cands_init)), dtype=torch.float32
+        )
         self._reset_train_diagnostics_accum()
 
         # Wrap the data collator so `ranker_embs`, `pos_tier`, and `candidate_scores` survive collation
@@ -222,9 +258,12 @@ class ListwiseSFTTrainer(SFTTrainer):
             if not param.requires_grad:
                 continue
             is_proj = "ranker_emb_projector" in name
-            is_scale = name.endswith((".scale", ".collab_scale")) or name in (
+            is_scale = name.endswith(
+                (".scale", ".collab_scale", ".slot_bias")
+            ) or name in (
                 "scale",
                 "collab_scale",
+                "slot_bias",
             )
             is_decay = (name in decay_parameters) and not is_scale
             if is_proj:
@@ -290,9 +329,11 @@ class ListwiseSFTTrainer(SFTTrainer):
         hidden_size = unwrapped.config.hidden_size
         device = next(unwrapped.parameters()).device
 
+        n_cands = len(self.candidate_token_ids) if self.candidate_token_ids else 20
         projector = RankerEmbeddingProjector(
             self.ranker_emb_dim,
             hidden_size,
+            num_candidates=n_cands,
             init_scale=self.projector_init_scale,
             init_collab_scale=self.collab_init_scale,
         ).to(device=device, dtype=torch.float32)
@@ -470,11 +511,10 @@ class ListwiseSFTTrainer(SFTTrainer):
                 pred_pos_logits = logits[batch_indices, pred_pos].float()
                 first_step_cand_logits = pred_pos_logits[:, cand_token_tensor]
 
-                # Add learnable collaborative cosine residual from Stage-2 GATv2 embeddings
-                # (mirrors OnnxExportableQwenReranker.forward exactly for 1e-5 export parity)
+                # Add permutation-equivariant collaborative residual + per-slot bias calibration
+                # (mirrors OnnxExportableQwenReranker.forward exactly for <1e-5 export parity)
                 if (
                     self.include_ranker_embeddings
-                    and ranker_embs is not None
                     and hasattr(self, "ranker_emb_projector")
                 ):
                     proj_module = getattr(
@@ -482,23 +522,33 @@ class ListwiseSFTTrainer(SFTTrainer):
                         "ranker_emb_projector",
                         self.ranker_emb_projector,
                     )
-                    if hasattr(proj_module, "compute_collab_logits"):
-                        with torch.amp.autocast(
-                            device_type=logits.device.type, enabled=False
+                    with torch.amp.autocast(
+                        device_type=logits.device.type, enabled=False
+                    ):
+                        if ranker_embs is not None and hasattr(
+                            proj_module, "compute_collab_logits"
                         ):
                             collab_logits = proj_module.compute_collab_logits(
                                 ranker_embs.to(
                                     device=logits.device, dtype=torch.float32
                                 )
                             )
-                        if emb_keep_mask is not None:
-                            collab_logits = collab_logits * emb_keep_mask.to(
-                                device=collab_logits.device,
-                                dtype=collab_logits.dtype,
+                            if emb_keep_mask is not None:
+                                collab_logits = collab_logits * emb_keep_mask.to(
+                                    device=collab_logits.device,
+                                    dtype=collab_logits.dtype,
+                                )
+                            first_step_cand_logits = (
+                                first_step_cand_logits + collab_logits
                             )
-                        first_step_cand_logits = (
-                            first_step_cand_logits + collab_logits
-                        )
+                        # Slot bias cancels frozen lm_head letter priors even under emb dropout
+                        if hasattr(proj_module, "compute_slot_bias"):
+                            slot_bias = proj_module.compute_slot_bias().to(
+                                device=logits.device, dtype=torch.float32
+                            )
+                            first_step_cand_logits = (
+                                first_step_cand_logits + slot_bias.unsqueeze(0)
+                            )
 
                 target_token_ids = labels[batch_indices, first_target_idx]
                 match_matrix = (
@@ -566,6 +616,37 @@ class ListwiseSFTTrainer(SFTTrainer):
                         ) * (tau ** 2)
                         effective_distill_alpha = self.distill_alpha
 
+                    # EMA-smoothed marginal slot-balance regularizer: penalizes persistent
+                    # static letter spikes ('N'/'P'/'T' vs 'B'/'D'/'F') and causal recency skew
+                    # without flattening sharp per-query predictions (gradient -> 0 when unbiased).
+                    slot_balance_loss = torch.tensor(
+                        0.0, device=logits.device, dtype=torch.float32
+                    )
+                    if model.training and self.slot_balance_alpha > 0.0:
+                        batch_probs = F.softmax(
+                            first_step_cand_logits[valid_cand_row], dim=-1
+                        )
+                        batch_mean_p = batch_probs.mean(dim=0)
+                        n_slots_k = int(batch_mean_p.numel())
+                        if self._running_slot_probs.numel() != n_slots_k:
+                            self._running_slot_probs = torch.full(
+                                (n_slots_k,),
+                                1.0 / float(n_slots_k),
+                                dtype=torch.float32,
+                            )
+                        ema_p = self._running_slot_probs.to(
+                            device=logits.device, dtype=torch.float32
+                        )
+                        beta = self.slot_balance_ema_beta
+                        p_tilde = (1.0 - beta) * ema_p + beta * batch_mean_p
+                        uniform_log_p = -math.log(float(n_slots_k))
+                        kl_uniform = (
+                            p_tilde
+                            * (torch.log(p_tilde.clamp(min=1e-8)) - uniform_log_p)
+                        ).sum()
+                        slot_balance_loss = kl_uniform / beta
+                        self._running_slot_probs = p_tilde.detach().cpu()
+
                     supervised_weight = max(
                         0.0, 1.0 - self.listwise_loss_alpha - effective_distill_alpha
                     )
@@ -573,6 +654,7 @@ class ListwiseSFTTrainer(SFTTrainer):
                         supervised_weight * base_sft_loss.float()
                         + self.listwise_loss_alpha * listwise_focal_loss.float()
                         + effective_distill_alpha * kd_loss.float()
+                        + self.slot_balance_alpha * slot_balance_loss.float()
                     )
 
                     if model.training:
@@ -616,6 +698,9 @@ class ListwiseSFTTrainer(SFTTrainer):
                             )
                             self._diag_accum["loss_kd_sum"] += (
                                 kd_loss.detach().float().item()
+                            )
+                            self._diag_accum["loss_slot_sum"] += (
+                                slot_balance_loss.detach().float().item()
                             )
                             if (
                                 self._last_proj_emb_norm is not None
@@ -680,6 +765,7 @@ class ListwiseSFTTrainer(SFTTrainer):
             "loss_sft_sum": 0.0,
             "loss_lw_sum": 0.0,
             "loss_kd_sum": 0.0,
+            "loss_slot_sum": 0.0,
             "proj_grad_norm_sum": 0.0,
             "proj_grad_steps": 0.0,
             "proj_emb_norm_sum": 0.0,
@@ -749,6 +835,7 @@ class ListwiseSFTTrainer(SFTTrainer):
             "loss_sft_raw": round(acc["loss_sft_sum"] / n_steps, 5),
             "loss_listwise_raw": round(acc["loss_lw_sum"] / n_steps, 5),
             "loss_distill_raw": round(acc["loss_kd_sum"] / n_steps, 5),
+            "loss_slot_raw": round(acc["loss_slot_sum"] / n_steps, 5),
         }
 
         if self.include_ranker_embeddings and hasattr(self, "ranker_emb_projector"):
@@ -775,6 +862,14 @@ class ListwiseSFTTrainer(SFTTrainer):
                 res["projector_collab_scale"] = round(
                     float(proj_module.collab_scale.detach().float().item()), 5
                 )
+            if hasattr(proj_module, "collab_head"):
+                res["projector_collab_weight_norm"] = round(
+                    float(proj_module.collab_head.weight.detach().float().norm().item()),
+                    5,
+                )
+            if hasattr(proj_module, "slot_bias"):
+                sb = proj_module.slot_bias.detach().float()
+                res["slot_bias_std"] = round(float(sb.std().item()), 5)
             if acc["proj_grad_steps"] > 0:
                 res["projector_grad_norm"] = round(
                     acc["proj_grad_norm_sum"] / acc["proj_grad_steps"], 5
