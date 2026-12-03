@@ -330,7 +330,7 @@ def build_embedding_ablation_fig(
 
     zero = ablation["zeroed_embs"]
     shuf = ablation["shuffled_embs"]
-    comp_key = f"ablation_composite_ndcg@{top_k}"
+    comp_key = f"ablation_balanced_ndcg@{top_k}"
     ndcg_key = f"ablation_ndcg@{top_k}"
 
     modes = [

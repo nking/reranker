@@ -87,6 +87,32 @@ class RerankerPromptFormatter:
         """Returns ['A',..'Z' for idx < 26, and 'C26', 'C27'], ... for larger pools before num_candidates subsampling."""
         return [chr(ord("A") + idx) if idx < 26 else f"C{idx}" for idx in
             range(num_candidates)]
+
+    @staticmethod
+    def _compute_natural_hit_mask(
+            movie_ids: np.ndarray,
+            candidate_ids: np.ndarray,
+            candidate_scores: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Identifies natural Stage-2 top-M hits (`s2_rank <= M - 1`, e.g., `s2_rank <= 19` for M=20).
+        Excludes rows where the upstream Parquet builder forcibly injected a Stage-2 top-20 miss
+        into column 0 with a score strictly below all 19 hard negatives (`s2_rank == M`), preventing
+        the reranker from learning an out-of-manifold outlier shortcut during training.
+        """
+        mids = np.asarray(movie_ids, dtype=np.int32)
+        cids = np.asarray(candidate_ids, dtype=np.int32)
+        cscores = np.asarray(candidate_scores, dtype=np.float32)
+        if cids.ndim != 2 or cids.shape[0] == 0 or cids.shape[1] <= 1:
+            return np.ones(len(mids), dtype=bool)
+
+        n_cands = cids.shape[1]
+        matches = cids == mids[:, None]
+        in_pool = matches.any(axis=1)
+        pos_col = np.where(in_pool, matches.argmax(axis=1), 0)
+        pos_scores = cscores[np.arange(len(mids)), pos_col]
+        s2_rank = (cscores > pos_scores[:, None]).sum(axis=1) + 1
+        return in_pool & (s2_rank <= (n_cands - 1))
     
     def _select_stratified_indices(
             self,
@@ -134,12 +160,14 @@ class RerankerPromptFormatter:
     def _read_parquet_subset_as_dataset(
             self,
             files: List[str],
-            max_samples: int,
+            max_samples: Optional[int],
             seed: int = 42,
+            filter_natural_hits: bool = False,
     ) -> Tuple[Dataset, str]:
         """
-        Reads only the `movie_id` column first to compute stratified sample indices, then
-        reads only the Parquet row groups containing those indices before materializing a Dataset.
+        Reads lightweight metadata columns first (`movie_id`, plus `candidate_ids`/`candidate_scores`
+        when `filter_natural_hits=True`) to compute stratified sample indices, then reads only the
+        touched Parquet row groups before materializing a Dataset.
         """
         pq_files = [pq.ParquetFile(f) for f in files]
         row_group_spans: List[Tuple[int, int, int, int]] = []
@@ -152,51 +180,90 @@ class RerankerPromptFormatter:
                     (total_rows, total_rows + rg_rows, file_idx, rg_idx)
                 )
                 total_rows += rg_rows
-        
-        if total_rows <= max_samples:
+
+        if not filter_natural_hits and (max_samples is None or max_samples <= 0 or total_rows <= max_samples):
             ds_full = load_dataset("parquet", data_files=files, split="train")
             assert isinstance(ds_full, Dataset)
-            return ds_full, "all"
-        
-        # Read only lightweight `movie_id` column across files for stratified sampling
-        movie_id_chunks = [
-            pf.read(columns=["movie_id"]).column("movie_id").to_numpy()
-            for pf in pq_files
-        ]
+            return ds_full, "all_nat0"
+
+        movie_id_chunks: List[np.ndarray] = []
+        natural_chunks: List[np.ndarray] = []
+        cols_to_read = (
+            ["movie_id", "candidate_ids", "candidate_scores"]
+            if filter_natural_hits
+            else ["movie_id"]
+        )
+        for pf in pq_files:
+            tbl = pf.read(columns=cols_to_read)
+            mids = tbl.column("movie_id").to_numpy().astype(np.int32, copy=False)
+            movie_id_chunks.append(mids)
+            if filter_natural_hits:
+                cids = np.asarray(tbl.column("candidate_ids").to_pylist(), dtype=np.int32)
+                cscores = np.asarray(tbl.column("candidate_scores").to_pylist(), dtype=np.float32)
+                natural_chunks.append(
+                    self._compute_natural_hit_mask(mids, cids, cscores)
+                )
+
         all_movie_ids = (
             np.concatenate(movie_id_chunks)
             if movie_id_chunks
             else np.empty(0, dtype=np.int32)
         )
-        chosen_indices = self._select_stratified_indices(
-            total_rows=total_rows,
-            max_samples=max_samples,
-            movie_ids=all_movie_ids if len(all_movie_ids) == total_rows else None,
-            seed=seed,
-        )
-        
+
+        if filter_natural_hits and natural_chunks:
+            natural_mask = np.concatenate(natural_chunks)
+            eligible_indices = np.where(natural_mask)[0].astype(np.int64)
+            if len(eligible_indices) == 0:
+                eligible_indices = np.arange(total_rows, dtype=np.int64)
+            else:
+                kept_pct = 100.0 * len(eligible_indices) / max(1, total_rows)
+                print(
+                    f"[RerankerPromptFormatter] Natural top-(M-1) hit filter kept "
+                    f"{len(eligible_indices):,}/{total_rows:,} rows ({kept_pct:.1f}%)",
+                    flush=True,
+                )
+        else:
+            eligible_indices = np.arange(total_rows, dtype=np.int64)
+
+        if max_samples is not None and max_samples > 0 and len(eligible_indices) > max_samples:
+            eligible_movie_ids = (
+                all_movie_ids[eligible_indices]
+                if len(all_movie_ids) == total_rows
+                else None
+            )
+            local_chosen = self._select_stratified_indices(
+                total_rows=len(eligible_indices),
+                max_samples=max_samples,
+                movie_ids=eligible_movie_ids,
+                seed=seed,
+            )
+            chosen_indices = eligible_indices[local_chosen]
+        else:
+            chosen_indices = eligible_indices
+
         # Map global chosen row indices -> (file_idx, rg_idx) -> local row offsets
         rg_starts = np.asarray([s[0] for s in row_group_spans], dtype=np.int64)
-        span_positions = np.searchsorted(rg_starts, chosen_indices,
-            side="right") - 1
-        
+        span_positions = np.searchsorted(rg_starts, chosen_indices, side="right") - 1
+
         grouped_offsets: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-        for global_idx, span_pos in zip(chosen_indices.tolist(),
-                span_positions.tolist()):
+        for global_idx, span_pos in zip(
+            chosen_indices.tolist(), span_positions.tolist()
+        ):
             start_row, _, file_idx, rg_idx = row_group_spans[span_pos]
             grouped_offsets[(file_idx, rg_idx)].append(global_idx - start_row)
-        
+
         sub_tables: List[pa.Table] = []
-        for (file_idx, rg_idx), local_offsets in sorted(
-                grouped_offsets.items()):
+        for (file_idx, rg_idx), local_offsets in sorted(grouped_offsets.items()):
             rg_table = pq_files[file_idx].read_row_group(rg_idx)
             sub_tables.append(
-                rg_table.take(pa.array(local_offsets, type=pa.int64())))
-        
+                rg_table.take(pa.array(local_offsets, type=pa.int64()))
+            )
+
         combined_table = pa.concat_tables(sub_tables)
-        files_sig = hashlib.md5("|".join(files).encode("utf-8")).hexdigest()[
-            :12]
-        subset_tag = f"pqsub_{files_sig}_n{len(chosen_indices)}_s{seed}"
+        files_sig = hashlib.md5("|".join(files).encode("utf-8")).hexdigest()[:12]
+        subset_tag = (
+            f"pqsub_{files_sig}_n{len(chosen_indices)}_s{seed}_nat{int(filter_natural_hits)}"
+        )
         return Dataset(combined_table), subset_tag
     
     def load_and_format_parquet_dataset_subset(
@@ -205,20 +272,23 @@ class RerankerPromptFormatter:
             max_samples: Optional[int] = None,
             seed: int = 42,
             training: bool = True,
+            filter_natural_hits: bool = False,
     ) -> Tuple[Dataset, Dict[str, Dict[str, int]], int]:
         """
-        Loads Parquet files, reading only touched Parquet row groups when `max_samples` is set,
-        so heavy embedding columns and prompt rendering are processed only for the subset.
+        Loads Parquet files, reading only touched Parquet row groups when `max_samples` or
+        `filter_natural_hits` is set, so heavy embedding columns and prompt rendering are
+        processed only for the kept subset.
         """
         files = [parquet_files] if isinstance(parquet_files, str) else list(parquet_files)
         state = PartialState()
-        
+
         with state.main_process_first():
-            if max_samples is not None and max_samples > 0:
+            if (max_samples is not None and max_samples > 0) or filter_natural_hits:
                 ds, subset_tag = self._read_parquet_subset_as_dataset(
                     files=files,
                     max_samples=max_samples,
                     seed=seed,
+                    filter_natural_hits=filter_natural_hits,
                 )
             else:
                 loaded: DatasetDict | Dataset | IterableDatasetDict | IterableDataset = (
@@ -226,18 +296,18 @@ class RerankerPromptFormatter:
                 )
                 ds = loaded["train"] if isinstance(loaded, DatasetDict) else loaded
                 assert isinstance(ds, Dataset), f"Expected Dataset, got {type(ds)}"
-                subset_tag = "all"
-            #columns: ['user_id', 'movie_id', 'rating', 'timestamp', 'candidate_ids', 'candidate_scores', 'user_embedding', 'candidate_embeddings']
+                subset_tag = "all_nat0"
+            # columns: ['user_id', 'movie_id', 'rating', 'timestamp', 'candidate_ids', 'candidate_scores', 'user_embedding', 'candidate_embeddings']
             arrow_schema = ds.data.schema
             num_candidates: int = arrow_schema.field(
                 "candidate_ids").type.list_size
-            
+
             cand_emb_type = arrow_schema.field("candidate_embeddings").type
             if isinstance(cand_emb_type.value_type, pa.FixedSizeListType):
                 ranker_out_features: int = cand_emb_type.value_type.list_size
             else:
                 ranker_out_features = cand_emb_type.list_size // num_candidates
-            
+
             return self.load_and_format_dataset(
                 dataset=ds,
                 ranker_out_features=ranker_out_features,
@@ -245,25 +315,29 @@ class RerankerPromptFormatter:
                 seed=seed,
                 training=training,
                 extra_fp_tag=subset_tag,
+                filter_natural_hits=False,  # Already applied in _read_parquet_subset_as_dataset
+                preserve_positive=not filter_natural_hits,
             )
-    
+
     def load_and_format_parquet_dataset(
             self,
             parquet_files: str | List[str],
             seed: int = 42,
             training: bool = True,
+            filter_natural_hits: bool = False,
     ) -> Tuple[Dataset, Dict[str, Dict[str, int]], int]:
         """
-        Loads preprocessed training/eval Parquet files, subsamples `num_candidates` candidates if
-        `num_candidates > num_candidates`, renders `"prompt"` and `"completion"`, and builds `qrels_dict`.
+        Loads preprocessed training/eval Parquet files, optionally filters to natural Stage-2 hits,
+        renders `"prompt"` and `"completion"`, and builds `qrels_dict`.
         """
         return self.load_and_format_parquet_dataset_subset(
             parquet_files=parquet_files,
             max_samples=None,
             seed=seed,
             training=training,
+            filter_natural_hits=filter_natural_hits,
         )
-    
+
     def load_and_format_dataset(
             self,
             dataset: Dataset,
@@ -272,6 +346,8 @@ class RerankerPromptFormatter:
             seed: int = 42,
             training: bool = True,
             extra_fp_tag: str = "",
+            filter_natural_hits: bool = False,
+            preserve_positive: bool = True,
     ) -> Tuple[Dataset, Dict[str, Dict[str, int]], int]:
         expected_columns = [
             "user_id",
@@ -288,6 +364,16 @@ class RerankerPromptFormatter:
             if col not in ds_col_names:
                 raise ValueError(f"dataset must have column '{col}'")
         
+        if filter_natural_hits and len(dataset) > 0:
+            nat_mask = self._compute_natural_hit_mask(
+                np.asarray(dataset["movie_id"], dtype=np.int32),
+                np.asarray(dataset["candidate_ids"], dtype=np.int32),
+                np.asarray(dataset["candidate_scores"], dtype=np.float32),
+            )
+            kept_idx = np.where(nat_mask)[0].tolist()
+            if kept_idx:
+                dataset = dataset.select(kept_idx)
+
         batch_size = min(256, max(1, len(dataset)))
         cand_labels = RerankerPromptFormatter.candidate_labels(self.num_candidates)
         
@@ -328,7 +414,7 @@ class RerankerPromptFormatter:
                 row_indices,
                 int(seed),
                 bool(training),
-                True,
+                bool(preserve_positive),
             )
                 
             """
@@ -352,7 +438,7 @@ class RerankerPromptFormatter:
         tiers_tag = "with_tiers" if self.movie_tiers is not None else "no_tiers"
         fp_raw = (
             f"{ds_fp}_s{seed}_k{self.num_candidates}_h{self.max_history}_"
-            f"f{ranker_out_features}_t{training}_{tiers_tag}_{extra_fp_tag}"
+            f"f{ranker_out_features}_t{training}_pp{int(preserve_positive)}_{tiers_tag}_{extra_fp_tag}"
         )
         map_fingerprint = hashlib.md5(fp_raw.encode("utf-8")).hexdigest()
         

@@ -206,7 +206,7 @@ class SplitName(Enum):
 
 class PipelineRunner:
     _dataset_cache: Dict[
-        Tuple[Any, str, Optional[int], bool],
+        Tuple[Any, str, Optional[int], bool, bool],
         Tuple[Dataset, Dict[str, Dict[str, int]], int],
     ] = {}
 
@@ -263,11 +263,12 @@ class PipelineRunner:
             1.35,
         )
         self.FOCAL_GAMMA: float = 0.0
-        self.LISTWISE_LOSS_ALPHA: float = 0.85
-        self.DISTILL_ALPHA: float = 0.10
+        self.LISTWISE_LOSS_ALPHA: float = 0.80
+        self.DISTILL_ALPHA: float = 0.15
         self.DISTILL_TEMPERATURE: float = 1.0
         self.PROJECTOR_LR_MULT: float = 5.0
-        self.COLLAB_INIT_SCALE: float = 3.0
+        self.COLLAB_INIT_SCALE: float = 0.0
+        self.FILTER_NATURAL_HITS_TRAIN_VAL: bool = True
         self.NUM_CATALOG_USERS = ranker_metadata_dict["num_users"]
         self.RANKER_OUT_FEATURES = ranker_metadata_dict["out_dim"]
 
@@ -1938,9 +1939,21 @@ class PipelineRunner:
             subsample: bool = False,
             max_samples: Optional[int] = None,
             training: bool = True,
+            filter_natural_hits: Optional[bool] = None,
     ) -> Tuple[Dataset, Dict[str, Dict[str, int]], int]:
         effective_max = max_samples if subsample else None
-        cache_key = (self.DataSize, split.value, effective_max, training)
+        use_natural_filter = (
+            bool(filter_natural_hits)
+            if filter_natural_hits is not None
+            else (self.FILTER_NATURAL_HITS_TRAIN_VAL and split != SplitName.TEST)
+        )
+        cache_key = (
+            self.DataSize,
+            split.value,
+            effective_max,
+            training,
+            use_natural_filter,
+        )
         if cache_key in self._dataset_cache:
             return self._dataset_cache[cache_key]
 
@@ -2006,6 +2019,7 @@ class PipelineRunner:
                 max_samples=effective_max,
                 seed=self.seed,
                 training=training,
+                filter_natural_hits=use_natural_filter,
             )
         )
 
@@ -2316,6 +2330,7 @@ class PipelineRunner:
             "distill_temperature": self.DISTILL_TEMPERATURE,
             "projector_lr_mult": self.PROJECTOR_LR_MULT,
             "collab_init_scale": self.COLLAB_INIT_SCALE,
+            "filter_natural_hits_train_val": self.FILTER_NATURAL_HITS_TRAIN_VAL,
             "tier_weights": list(self.TIER_WEIGHTS),
             "ipw_tier_loss_weights": list(self.IPW_TIER_LOSS_WEIGHTS),
             "per_device_train_batch_size": sched["train_batch_size"],
@@ -2829,6 +2844,19 @@ class PipelineRunner:
                 f"lift_comp_ndcg={lift.get(self.PRIMARY_METRIC_NAME)}",
                 flush=True,
             )
+            nat_brk = var_diag.get("natural_vs_injected_breakdown", {})
+            nat_m = nat_brk.get("natural_top_m_minus_1")
+            bot_m = nat_brk.get("bottom_slot_rank_m")
+            if nat_m and bot_m:
+                ndcg_k = f"ndcg@{self.EVAL_TOP_K}"
+                print(
+                    f"[DIAG_NATURAL_LIFT] variant={variant_name} "
+                    f"natural_top19(n={nat_m['n']}): "
+                    f"S2={nat_m[f's2_{ndcg_k}']:.4f} -> RR={nat_m[f'rr_{ndcg_k}']:.4f} "
+                    f"(delta={nat_m[f'delta_{ndcg_k}']:+.4f}, P@1 {nat_m['s2_p1']:.3f}->{nat_m['rr_p1']:.3f}) | "
+                    f"bottom_slot(n={bot_m['n']}): RR={bot_m[f'rr_{ndcg_k}']:.4f}",
+                    flush=True,
+                )
 
             if PartialState().is_main_process:
                 with open(

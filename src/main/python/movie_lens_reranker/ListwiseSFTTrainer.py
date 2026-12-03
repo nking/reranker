@@ -101,7 +101,7 @@ class ListwiseSFTTrainer(SFTTrainer):
         eval_tier_weights: Tuple[float, float, float] = (0.28, 0.34, 0.38),
         emb_dropout_prob: float = 0.0,
         projector_init_scale: float = 0.5,
-        collab_init_scale: float = 3.0,
+        collab_init_scale: float = 0.0,
         projector_lr_mult: float = 5.0,
         **kwargs,
     ):

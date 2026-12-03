@@ -451,4 +451,68 @@ def compute_interaction_and_calibration_diagnostics(
                 if k in reranker_m and k in stage2_m
             }
 
+            # Natural Stage-2 top-(M-1) hits vs bottom-slot (s2_rank == M, likely injected misses)
+            if n_valid > 0 and n_cands > 1:
+                valid_s2 = s2_arr[valid_mask]
+                row_ar = np.arange(n_valid)
+                s2_pos_score = valid_s2[row_ar, valid_pos]
+                rr_pos_score = valid_scores[row_ar, valid_pos]
+                s2_ranks = (valid_s2 > s2_pos_score[:, None]).sum(axis=1) + 1
+                rr_ranks = (valid_scores > rr_pos_score[:, None]).sum(axis=1) + 1
+
+                if isinstance(query_tiers, dict):
+                    all_tiers_arr = np.asarray(
+                        [int(query_tiers.get(f"q_{idx}", 0)) for idx in range(n_preds)],
+                        dtype=np.int64,
+                    )
+                else:
+                    raw_t = np.asarray(query_tiers, dtype=np.int64).reshape(-1)
+                    all_tiers_arr = np.asarray(
+                        [int(raw_t[idx]) if idx < raw_t.size else 0 for idx in range(n_preds)],
+                        dtype=np.int64,
+                    )
+                valid_tiers = all_tiers_arr[valid_mask]
+
+                def _slice_stats(mask: np.ndarray) -> Dict[str, float]:
+                    n_m = int(np.sum(mask))
+                    if n_m == 0:
+                        return {
+                            "n": 0,
+                            f"s2_ndcg@{top_k}": 0.0,
+                            f"rr_ndcg@{top_k}": 0.0,
+                            f"delta_ndcg@{top_k}": 0.0,
+                            "s2_p1": 0.0,
+                            "rr_p1": 0.0,
+                            "delta_p1": 0.0,
+                        }
+                    s2_r = s2_ranks[mask]
+                    rr_r = rr_ranks[mask]
+                    s2_n = float(np.where(s2_r <= top_k, 1.0 / np.log2(s2_r + 1.0), 0.0).mean())
+                    rr_n = float(np.where(rr_r <= top_k, 1.0 / np.log2(rr_r + 1.0), 0.0).mean())
+                    s2_p1 = float((s2_r == 1).mean())
+                    rr_p1 = float((rr_r == 1).mean())
+                    return {
+                        "n": n_m,
+                        f"s2_ndcg@{top_k}": round(s2_n, 5),
+                        f"rr_ndcg@{top_k}": round(rr_n, 5),
+                        f"delta_ndcg@{top_k}": round(rr_n - s2_n, 5),
+                        "s2_p1": round(s2_p1, 5),
+                        "rr_p1": round(rr_p1, 5),
+                        "delta_p1": round(rr_p1 - s2_p1, 5),
+                    }
+
+                nat_mask = s2_ranks <= (n_cands - 1)
+                bot_mask = s2_ranks == n_cands
+                result["natural_vs_injected_breakdown"] = {
+                    "all_rows": _slice_stats(np.ones(n_valid, dtype=bool)),
+                    "natural_top_m_minus_1": _slice_stats(nat_mask),
+                    "natural_head": _slice_stats(nat_mask & (valid_tiers == 0)),
+                    "natural_torso": _slice_stats(nat_mask & (valid_tiers == 1)),
+                    "natural_tail": _slice_stats(nat_mask & (valid_tiers == 2)),
+                    "bottom_slot_rank_m": _slice_stats(bot_mask),
+                    "bottom_head": _slice_stats(bot_mask & (valid_tiers == 0)),
+                    "bottom_torso": _slice_stats(bot_mask & (valid_tiers == 1)),
+                    "bottom_tail": _slice_stats(bot_mask & (valid_tiers == 2)),
+                }
+
     return result
