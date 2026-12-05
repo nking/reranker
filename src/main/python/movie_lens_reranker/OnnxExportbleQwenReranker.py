@@ -1,26 +1,48 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
+
+
+class _ProjectorWithCollabModule(nn.Module):
+    """Calls `forward_with_collab` via `nn.Module.__call__` so all traced ONNX ops stay under `/projector/` (FP32-protected)."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    @property
+    def weight(self) -> nn.Parameter:
+        return self.inner.weight
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.inner.forward_with_collab(x)
+
 
 class OnnxExportableQwenReranker(nn.Module):
     """
     Wraps the merged Qwen2 transformer backbone (`qwen_model.model`), the trained
-    24->hidden_size GATv2 projector, and the 5-candidate output projection head
+    24->hidden_size GATv2 projector, and the candidate output projection head
     into a single loop-free, ONNX-traceable module.
     """
 
     def __init__(
         self,
         qwen_model: nn.Module,
-        projector: Optional[nn.Linear],
+        projector: Optional[nn.Module],
         emb_token_id: int,
         candidate_token_ids: List[int],
         include_ranker_embeddings: bool = True,
     ):
         super().__init__()
-        # Use the transformer backbone directly so we only project the final token over the 5 candidates
         self.backbone = qwen_model.model
-        self.projector = projector
+        self._projector_returns_collab = (
+            projector is not None and hasattr(projector, "forward_with_collab")
+        )
+        self.projector = (
+            _ProjectorWithCollabModule(projector)
+            if self._projector_returns_collab
+            else projector
+        )
         self.emb_token_id = int(emb_token_id)
         self.include_ranker_embeddings = include_ranker_embeddings
         self.num_emb_slots = 1 + len(candidate_token_ids)
@@ -28,14 +50,20 @@ class OnnxExportableQwenReranker(nn.Module):
         cand_ids_tensor = torch.tensor(candidate_token_ids, dtype=torch.long)
         self.register_buffer("candidate_token_ids", cand_ids_tensor, persistent=True)
 
-        # Extract only the [top_k, hidden_size] rows of lm_head corresponding to [A]..[E]
         lm_head = qwen_model.get_output_embeddings()
         hidden_size = lm_head.weight.size(1)
         top_k = len(candidate_token_ids)
+        has_slot_bias = (
+            include_ranker_embeddings
+            and projector is not None
+            and hasattr(projector, "compute_slot_bias")
+        )
+        use_bias = (lm_head.bias is not None) or has_slot_bias
+
         self.candidate_head = nn.Linear(
             hidden_size,
             top_k,
-            bias=lm_head.bias is not None,
+            bias=use_bias,
             dtype=lm_head.weight.dtype,
             device=lm_head.weight.device,
         )
@@ -43,10 +71,19 @@ class OnnxExportableQwenReranker(nn.Module):
             self.candidate_head.weight.copy_(
                 torch.index_select(lm_head.weight, dim=0, index=cand_ids_tensor)
             )
-            if lm_head.bias is not None:
-                self.candidate_head.bias.copy_(
-                    torch.index_select(lm_head.bias, dim=0, index=cand_ids_tensor)
-                )
+            if use_bias:
+                if lm_head.bias is not None:
+                    self.candidate_head.bias.copy_(
+                        torch.index_select(lm_head.bias, dim=0, index=cand_ids_tensor)
+                    )
+                else:
+                    self.candidate_head.bias.zero_()
+                if has_slot_bias:
+                    slot_bias = projector.compute_slot_bias().detach().to(
+                        device=self.candidate_head.bias.device,
+                        dtype=self.candidate_head.bias.dtype,
+                    )
+                    self.candidate_head.bias.add_(slot_bias)
 
     def forward(
         self,
@@ -59,8 +96,8 @@ class OnnxExportableQwenReranker(nn.Module):
         collab_logits: Optional[torch.Tensor] = None
         if self.include_ranker_embeddings and self.projector is not None:
             embs_in = ranker_embs.to(dtype=self.projector.weight.dtype)
-            if hasattr(self.projector, "forward_with_collab"):
-                projected_fp, collab_fp = self.projector.forward_with_collab(embs_in)
+            if self._projector_returns_collab:
+                projected_fp, collab_fp = self.projector(embs_in)
                 projected = projected_fp.to(dtype=inputs_embeds.dtype)
                 collab_logits = collab_fp.float()
             else:
@@ -68,7 +105,6 @@ class OnnxExportableQwenReranker(nn.Module):
                 if hasattr(self.projector, "compute_collab_logits"):
                     collab_logits = self.projector.compute_collab_logits(embs_in).float()
 
-            # Loop-free ONNX-traceable replacement of `<|vision_pad|>` token positions
             mask = input_ids == self.emb_token_id
             slot_idx = (mask.long().cumsum(dim=1) - 1).clamp(
                 min=0, max=self.num_emb_slots - 1
@@ -79,7 +115,6 @@ class OnnxExportableQwenReranker(nn.Module):
                 mask.unsqueeze(-1), gathered_embs, inputs_embeds
             )
 
-        # Explicit position_ids so left-padded batches have identical RoPE positions to unpadded inputs
         position_ids = (attention_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
 
         backbone_outputs = self.backbone(
@@ -90,17 +125,10 @@ class OnnxExportableQwenReranker(nn.Module):
         )
         hidden_states = backbone_outputs[0]
 
-        # Use non-negative index `seq_len - 1` to avoid ONNX aten::index negative-index warnings
         last_token_idx = inputs_embeds.size(1) - 1
         last_hidden = hidden_states[:, last_token_idx, :]
 
         cand_logits = self.candidate_head(last_hidden).float()
         if collab_logits is not None:
             cand_logits = cand_logits + collab_logits
-        if (
-            self.include_ranker_embeddings
-            and self.projector is not None
-            and hasattr(self.projector, "compute_slot_bias")
-        ):
-            cand_logits = cand_logits + self.projector.compute_slot_bias().float().unsqueeze(0)
         return torch.log_softmax(cand_logits, dim=-1)
