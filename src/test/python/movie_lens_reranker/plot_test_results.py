@@ -1,13 +1,13 @@
+import argparse
 import json
 import os
 import sys
+import textwrap
 from pathlib import Path
-from typing import Any, List
+from typing import Any, Dict, List, Optional
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-
-import textwrap
 
 epilog = textwrap.dedent(r"""
     Example Usages:
@@ -23,11 +23,12 @@ epilog = textwrap.dedent(r"""
           --input-dir="../full/" \
           --export-png-dir="../full/"
 
-    Write curves for the Train results and a local input directory w.r.t. reranker dir:
+      Write curves for the Train results and a local input directory w.r.t. reranker dir:
         python3 src/test/python/movie_lens_reranker/plot_test_results.py \
           --input-dir="../TMP_RERANKER/TMP03/full" \
           --export-png-dir="../TMP_RERANKER/TMP03/full"
 """)
+
 
 def _get_project_dir() -> str:
     cwd = os.getcwd()
@@ -35,17 +36,20 @@ def _get_project_dir() -> str:
     proj_dir = ""
     while head and head != os.sep:
         head, tail = os.path.split(head)
-        if tail:  # Add only if not an empty string (e.g., from root or multiple separators)
+        if tail:
             if tail == "reranker":
                 proj_dir = os.path.join(head, tail)
                 break
     return proj_dir
+
+
 proj_dir = _get_project_dir()
 for path in ("src/main/python/movie_lens_reranker", "src/test/python/movie_lens_reranker"):
     target_path = os.path.join(proj_dir, path)
     target_path = str(Path(target_path).resolve())
     if target_path not in sys.path:
         sys.path.append(target_path)
+
 
 def _str_to_bool(val: str) -> bool:
     if isinstance(val, bool):
@@ -57,9 +61,13 @@ def _str_to_bool(val: str) -> bool:
         return False
     raise argparse.ArgumentTypeError(f"Invalid boolean value: '{val}'")
 
-from helper import *
 
-#============================
+try:
+    from helper import *  # noqa: F401,F403
+except ImportError:
+    pass
+
+# ============================
 VARIANT_ORDER = ["stage2_baseline", "fp32", "awq_w4a16", "smoothquant_w8a8"]
 VARIANT_LABELS = {
     "stage2_baseline": "Stage-2 Baseline",
@@ -107,7 +115,7 @@ def load_all_test_artifacts(input_dir: Path) -> Dict[str, Any]:
 def _infer_top_k(metrics_by_variant: Dict[str, Dict[str, Any]]) -> int:
     for entry in metrics_by_variant.values():
         for k in entry.get("metrics", {}).keys():
-            if k.startswith("composite_ndcg@"):
+            if k.startswith(("balanced_ndcg@", "composite_ndcg@", "ndcg@")):
                 return int(k.split("@")[1])
     return 5
 
@@ -118,7 +126,12 @@ def build_ranking_and_lift_fig(
     top_k: int = 5,
 ) -> go.Figure:
     """Panel 1: Overall & per-tier ranking metrics vs. Stage-2 Baseline + latency summary."""
+    has_balanced = any(
+        f"balanced_ndcg@{top_k}" in entry.get("metrics", {})
+        for entry in metrics_by_variant.values()
+    )
     metric_keys = [
+        *([f"balanced_ndcg@{top_k}"] if has_balanced else []),
         f"composite_ndcg@{top_k}",
         f"ndcg@{top_k}",
         f"mrr@{top_k}",
@@ -129,6 +142,7 @@ def build_ranking_and_lift_fig(
         f"ndcg_tail@{top_k}",
     ]
     metric_labels = [
+        *([f"Balanced NDCG@{top_k}"] if has_balanced else []),
         f"Comp NDCG@{top_k}",
         f"NDCG@{top_k}",
         f"MRR@{top_k}",
@@ -175,11 +189,7 @@ def build_ranking_and_lift_fig(
         hover_texts = [
             (
                 f"<b>{VARIANT_LABELS[v]}</b><br>{lbl}: {val:.4f}"
-                + (
-                    f"<br>Δ vs Stage-2: {lift[k]:+.4f}"
-                    if k in lift
-                    else ""
-                )
+                + (f"<br>Δ vs Stage-2: {lift[k]:+.4f}" if k in lift else "")
             )
             if val is not None
             else ""
@@ -214,23 +224,41 @@ def build_ranking_and_lift_fig(
 
 
 def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
-    """Panel 2: Calibration before/after temperature scaling T* + confidence vs. accuracy."""
+    """
+    Panel 2: Calibration before/after temperature scaling T* + confidence vs. accuracy.
+    Automatically prefers `calibration_natural_top_m_minus_1` when present so injected
+    Stage-2 misses do not pin T* at 5.000, while surfacing full-split calibration in hover text.
+    """
     variants = [
         v
         for v in ("fp32", "awq_w4a16", "smoothquant_w8a8")
-        if v in diagnostics and "calibration" in diagnostics[v]
+        if v in diagnostics
+        and (
+            diagnostics[v].get("calibration_natural_top_m_minus_1")
+            or diagnostics[v].get("calibration")
+        )
     ]
-    labels = [
-        f"{VARIANT_LABELS[v]}<br>(T*={diagnostics[v]['calibration'].get('optimal_temperature', 1.0):.3f})"
-        for v in variants
-    ]
+
+    use_natural = bool(
+        variants
+        and all(
+            bool(diagnostics[v].get("calibration_natural_top_m_minus_1"))
+            for v in variants
+        )
+    )
+    cal_key = "calibration_natural_top_m_minus_1" if use_natural else "calibration"
+    scope_tag = (
+        "Natural Top-19 Only (Excl. Injected Misses)"
+        if use_natural
+        else "Full Test Split"
+    )
 
     fig = make_subplots(
         rows=1,
         cols=2,
         subplot_titles=(
-            "ECE (10-Bin): Raw vs. Post-Temperature Scaling",
-            "Top-1 Accuracy vs. Mean Top-1 Confidence & NLL",
+            f"ECE (10-Bin): Raw vs. Post-Temperature Scaling [{scope_tag}]",
+            f"Top-1 Accuracy vs. Mean Top-1 Confidence & NLL [{scope_tag}]",
         ),
         horizontal_spacing=0.14,
     )
@@ -238,12 +266,27 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
     if not variants:
         return fig
 
-    raw_ece = [diagnostics[v]["calibration"]["ece_10bin"] for v in variants]
-    post_ece = [diagnostics[v]["calibration"]["post_temp_ece_10bin"] for v in variants]
-    acc = [diagnostics[v]["calibration"]["top1_accuracy"] for v in variants]
-    conf = [diagnostics[v]["calibration"]["mean_top1_confidence"] for v in variants]
-    raw_nll = [diagnostics[v]["calibration"]["nll"] for v in variants]
-    post_nll = [diagnostics[v]["calibration"]["post_temp_nll"] for v in variants]
+    labels = [
+        f"{VARIANT_LABELS[v]}<br>(T*={diagnostics[v][cal_key].get('optimal_temperature', 1.0):.3f})"
+        for v in variants
+    ]
+
+    raw_ece = [diagnostics[v][cal_key]["ece_10bin"] for v in variants]
+    post_ece = [diagnostics[v][cal_key]["post_temp_ece_10bin"] for v in variants]
+    acc = [diagnostics[v][cal_key]["top1_accuracy"] for v in variants]
+    conf = [diagnostics[v][cal_key]["mean_top1_confidence"] for v in variants]
+    raw_nll = [diagnostics[v][cal_key]["nll"] for v in variants]
+    post_nll = [diagnostics[v][cal_key]["post_temp_nll"] for v in variants]
+
+    full_hover = [
+        (
+            f"<br>Full-Split Raw ECE: {diagnostics[v]['calibration']['ece_10bin']:.4f} "
+            f"(T*={diagnostics[v]['calibration']['optimal_temperature']:.3f})"
+            if use_natural and diagnostics[v].get("calibration")
+            else ""
+        )
+        for v in variants
+    ]
 
     fig.add_trace(
         go.Bar(
@@ -253,6 +296,11 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#EF4444",
             text=[f"{v:.4f}" for v in raw_ece],
             textposition="outside",
+            hovertext=[
+                f"<b>{VARIANT_LABELS[v]}</b><br>Raw ECE: {e:.4f}{fh}"
+                for v, e, fh in zip(variants, raw_ece, full_hover)
+            ],
+            hoverinfo="text",
         ),
         row=1,
         col=1,
@@ -265,6 +313,11 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#10B981",
             text=[f"{v:.4f}" for v in post_ece],
             textposition="outside",
+            hovertext=[
+                f"<b>{VARIANT_LABELS[v]}</b><br>Post-T* ECE: {e:.4f}{fh}"
+                for v, e, fh in zip(variants, post_ece, full_hover)
+            ],
+            hoverinfo="text",
         ),
         row=1,
         col=1,
@@ -301,15 +354,18 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
         col=2,
     )
 
-    fig.update_yaxes(title_text="ECE (lower is better)", range=[0, max(raw_ece) * 1.25], row=1, col=1)
+    max_ece = max(max(raw_ece, default=0.05), max(post_ece, default=0.05), 0.01)
+    fig.update_yaxes(
+        title_text="ECE (lower is better)", range=[0, max_ece * 1.28], row=1, col=1
+    )
     fig.update_yaxes(title_text="Probability / Accuracy", range=[0, 1.0], row=1, col=2)
     fig.update_layout(
-        title="2. Calibration & Post-Hoc Temperature Scaling Diagnostics (3B)",
+        title=f"2. Calibration & Post-Hoc Temperature Scaling Diagnostics (3B — {scope_tag})",
         barmode="group",
         template="plotly_white",
-        height=420,
+        height=430,
         legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=100, b=50),
+        margin=dict(t=105, b=50),
     )
     return fig
 
@@ -330,18 +386,22 @@ def build_embedding_ablation_fig(
 
     zero = ablation["zeroed_embs"]
     shuf = ablation["shuffled_embs"]
-    comp_key = f"ablation_balanced_ndcg@{top_k}"
     ndcg_key = f"ablation_ndcg@{top_k}"
+
+    if f"ablation_balanced_ndcg@{top_k}" in zero:
+        primary_key = f"ablation_balanced_ndcg@{top_k}"
+        primary_label = f"Balanced NDCG@{top_k}"
+    elif f"ablation_composite_ndcg@{top_k}" in zero:
+        primary_key = f"ablation_composite_ndcg@{top_k}"
+        primary_label = f"Composite NDCG@{top_k}"
+    else:
+        primary_key = None
+        primary_label = None
 
     modes = [
         f"Baseline ({VARIANT_LABELS.get(source_variant, source_variant)})",
         f"Zeroed Embs<br>(Flip={zero['top1_flip_rate']:.1%}, KL={zero['mean_kl_from_baseline']:.2f})",
         f"Shuffled Embs<br>(Flip={shuf['top1_flip_rate']:.1%}, KL={shuf['mean_kl_from_baseline']:.2f})",
-    ]
-    comp_vals = [
-        ablation["baseline_composite_ndcg"],
-        zero[comp_key],
-        shuf[comp_key],
     ]
     ndcg_vals = [
         ablation["baseline_ndcg"],
@@ -350,22 +410,32 @@ def build_embedding_ablation_fig(
     ]
 
     fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            name=f"Composite NDCG@{top_k}",
-            x=modes,
-            y=comp_vals,
-            marker_color=["#2563EB", "#F59E0B", "#DC2626"],
-            text=[f"{v:.4f}" for v in comp_vals],
-            textposition="outside",
+    if primary_key is not None:
+        primary_vals = [
+            ablation["baseline_composite_ndcg"],
+            zero[primary_key],
+            shuf[primary_key],
+        ]
+        fig.add_trace(
+            go.Bar(
+                name=primary_label,
+                x=modes,
+                y=primary_vals,
+                marker_color=["#2563EB", "#F59E0B", "#DC2626"],
+                text=[f"{v:.4f}" for v in primary_vals],
+                textposition="outside",
+            )
         )
-    )
     fig.add_trace(
         go.Bar(
             name=f"Overall NDCG@{top_k}",
             x=modes,
             y=ndcg_vals,
-            marker_color=["#60A5FA", "#FCD34D", "#F87171"],
+            marker_color=(
+                ["#60A5FA", "#FCD34D", "#F87171"]
+                if primary_key is not None
+                else ["#2563EB", "#F59E0B", "#DC2626"]
+            ),
             text=[f"{v:.4f}" for v in ndcg_vals],
             textposition="outside",
         )
@@ -487,8 +557,8 @@ def build_slot_bias_fig(diagnostics: Dict[str, Any]) -> go.Figure:
     return fig
 
 
-def build_parity_fig(parity: Dict[str, Any]) -> Optional[go.Figure]:
-    """Panel 5: Quantization & Export Parity Drift from test_parity_comparison.json."""
+def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figure]:
+    """Panel 5: Quantization & Export Parity Drift (plus Flipped-Query Cost hover info)."""
     comps = parity.get("comparisons", {})
     if not comps:
         return None
@@ -503,12 +573,32 @@ def build_parity_fig(parity: Dict[str, Any]) -> Optional[go.Figure]:
         if k not in ("pytorch_vs_fp32", "awq_w4a16_vs_fp32", "smoothquant_w8a8_vs_fp32")
     ]
 
-    labels = [
-        f"{k}<br>[{comps[k]['status']}, n={comps[k]['num_shared_examples']:,}]"
-        for k in ordered_keys
-    ]
+    labels = []
+    flip_hovers = []
+    for k in ordered_keys:
+        c = comps[k]
+        fc = c.get("flipped_query_cost")
+        if fc:
+            d_ndcg = fc.get(f"delta_ndcg@{top_k}_on_flipped", 0.0)
+            labels.append(
+                f"{k}<br>[{c['status']}, n={c['num_shared_examples']:,}, flip ΔNDCG={d_ndcg:+.4f}]"
+            )
+            flip_hovers.append(
+                f"<br>Flipped: {fc['n_flipped']}/{fc['n_valid']} ({fc['flip_rate']:.2%})"
+                f"<br>ΔNDCG@{top_k} on flipped: {d_ndcg:+.4f}"
+                f"<br>ΔP@1 on flipped: {fc.get('delta_p1_on_flipped', 0.0):+.4f}"
+                f"<br>FP32 margin (flipped vs agreed): "
+                f"{fc.get('mean_fp32_margin_on_flipped', 0.0):.4f} vs {fc.get('mean_fp32_margin_on_agreed', 0.0):.4f}"
+            )
+        else:
+            labels.append(f"{k}<br>[{c['status']}, n={c['num_shared_examples']:,}]")
+            flip_hovers.append("")
+
     top1_agree = [comps[k]["top1_agreement"] for k in ordered_keys]
-    topk_key = next((c for c in comps[ordered_keys[0]] if c.startswith("top") and c.endswith("_overlap")), "top5_overlap")
+    topk_key = next(
+        (c for c in comps[ordered_keys[0]] if c.startswith("top") and c.endswith("_overlap")),
+        f"top{top_k}_overlap",
+    )
     topk_overlap = [comps[k].get(topk_key, 0.0) for k in ordered_keys]
     mean_kl = [comps[k]["mean_kl_divergence"] for k in ordered_keys]
     mean_log_diff = [comps[k]["mean_log_prob_abs_diff"] for k in ordered_keys]
@@ -532,6 +622,11 @@ def build_parity_fig(parity: Dict[str, Any]) -> Optional[go.Figure]:
             marker_color="#2563EB",
             text=[f"{v:.1%}" for v in top1_agree],
             textposition="outside",
+            hovertext=[
+                f"<b>{k}</b><br>Top-1 Agreement: {v:.2%}{fh}"
+                for k, v, fh in zip(ordered_keys, top1_agree, flip_hovers)
+            ],
+            hoverinfo="text",
         ),
         row=1,
         col=1,
@@ -592,9 +687,260 @@ def build_parity_fig(parity: Dict[str, Any]) -> Optional[go.Figure]:
         title="5. Export & Quantization Parity Drift (test_parity_comparison.json)",
         barmode="group",
         template="plotly_white",
-        height=430,
+        height=440,
         legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=50),
+        margin=dict(t=105, b=60),
+    )
+    return fig
+
+
+def build_permutation_and_reordering_fig(
+    diagnostics: Dict[str, Any], top_k: int = 5
+) -> Optional[go.Figure]:
+    """
+    Panel 6: 3C Candidate Permutation Consistency (left) +
+    Query-Level Stage-2 Reordering Dynamics & Bootstrap 95% CI on Natural Top-19 (right).
+    """
+    perm_diag = None
+    perm_var = None
+    for v in ("fp32", "awq_w4a16", "smoothquant_w8a8"):
+        pc = diagnostics.get(v, {}).get("permutation_consistency")
+        if pc and not pc.get("skipped"):
+            perm_diag = pc
+            perm_var = v
+            break
+
+    reord_variants = [
+        v
+        for v in ("fp32", "awq_w4a16", "smoothquant_w8a8")
+        if diagnostics.get(v, {}).get("reordering_vs_stage2", {}).get("natural_top_m_minus_1")
+    ]
+
+    if perm_diag is None and not reord_variants:
+        return None
+
+    perm_sub = (
+        f"3C Permutation Consistency ({VARIANT_LABELS.get(perm_var, perm_var)}, "
+        f"n={perm_diag['num_examples']}, KL={perm_diag['mean_kl_divergence']:.4f})"
+        if perm_diag
+        else "3C Permutation Consistency (N/A)"
+    )
+
+    ci_tag = ""
+    if reord_variants:
+        ref_v = reord_variants[0]
+        boot_nat = (
+            diagnostics[ref_v]
+            .get("bootstrap_ci_vs_stage2", {})
+            .get("natural_top_m_minus_1", {})
+            .get(f"delta_ndcg@{top_k}")
+        )
+        if boot_nat:
+            ci_tag = (
+                f" | {VARIANT_LABELS[ref_v]} ΔNDCG@{top_k}={boot_nat['mean_delta']:+.4f} "
+                f"95% CI [{boot_nat['ci95_lo']:+.4f}, {boot_nat['ci95_hi']:+.4f}]"
+            )
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=(
+            perm_sub,
+            f"Query Reordering vs. Stage-2 (Natural Top-19){ci_tag}",
+        ),
+        horizontal_spacing=0.12,
+    )
+
+    if perm_diag is not None:
+        p_metrics = [
+            ("Kendall τ", perm_diag["mean_kendall_tau"], "#2563EB"),
+            ("Spearman ρ", perm_diag["mean_spearman_rho"], "#3B82F6"),
+            ("Top-1 Agree", perm_diag["top1_agreement"], "#10B981"),
+            (f"Top-{top_k} Overlap", perm_diag.get(f"top{top_k}_overlap", 0.0), "#059669"),
+            (f"Top-{top_k} Jaccard", perm_diag.get(f"top{top_k}_jaccard", 0.0), "#6366F1"),
+        ]
+        fig.add_trace(
+            go.Bar(
+                name="Permutation Consistency",
+                x=[m[0] for m in p_metrics],
+                y=[m[1] for m in p_metrics],
+                marker_color=[m[2] for m in p_metrics],
+                text=[f"{m[1]:.3f}" for m in p_metrics],
+                textposition="outside",
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+
+    if reord_variants:
+        r_keys = [
+            ("Win Rate", "win_rate"),
+            ("Tie Rate", "tie_rate"),
+            ("Loss Rate", "loss_rate"),
+            (f"Top-{top_k} Promo", f"top{top_k}_promo_rate"),
+            (f"Top-{top_k} Demo", f"top{top_k}_demo_rate"),
+            ("S2 Spearman ρ", "s2_spearman_rho"),
+        ]
+        for v in reord_variants:
+            rn = diagnostics[v]["reordering_vs_stage2"]["natural_top_m_minus_1"]
+            vals = [rn.get(k, 0.0) for _, k in r_keys]
+            fig.add_trace(
+                go.Bar(
+                    name=f"{VARIANT_LABELS[v]} (NetWin={rn.get('net_win_rate', 0.0):+.3f})",
+                    x=[lbl for lbl, _ in r_keys],
+                    y=vals,
+                    marker_color=VARIANT_COLORS[v],
+                    text=[f"{val:.3f}" for val in vals],
+                    textposition="outside",
+                ),
+                row=1,
+                col=2,
+            )
+
+    fig.update_yaxes(title_text="Consistency (1.0 = Invariant)", range=[0, 1.15], row=1, col=1)
+    fig.update_yaxes(title_text="Rate / Correlation", range=[0, 1.15], row=1, col=2)
+    fig.update_layout(
+        title="6. Order Invariance (3C) & Query-Level Reordering Dynamics vs. Stage-2",
+        barmode="group",
+        template="plotly_white",
+        height=440,
+        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
+        margin=dict(t=105, b=55),
+    )
+    return fig
+
+
+def build_history_and_diversity_fig(
+    diagnostics: Dict[str, Any], top_k: int = 5
+) -> Optional[go.Figure]:
+    """
+    Panel 7: Natural Top-19 Lift by Watch-History Length (left) +
+    Catalog & Slate Diversity Guardrails vs. Stage-2 (right).
+    """
+    hist_variants = [
+        v
+        for v in ("fp32", "awq_w4a16", "smoothquant_w8a8")
+        if diagnostics.get(v, {}).get("history_length_breakdown")
+    ]
+    div_variants = [
+        v
+        for v in ("fp32", "awq_w4a16", "smoothquant_w8a8")
+        if diagnostics.get(v, {}).get("catalog_and_diversity")
+    ]
+
+    if not hist_variants and not div_variants:
+        return None
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=(
+            f"Natural Top-19 NDCG@{top_k} by Watch-History Length",
+            f"Catalog & Slate Diversity Guardrails (Top-{top_k} vs. Stage-2)",
+        ),
+        horizontal_spacing=0.12,
+    )
+
+    if hist_variants:
+        ref_h = diagnostics[hist_variants[0]]["history_length_breakdown"]
+        buckets = [b for b, s in ref_h.items() if s.get("n", 0) > 0]
+        bucket_labels = [f"{b}<br>(n={ref_h[b]['n']:,})" for b in buckets]
+
+        s2_vals = [ref_h[b].get(f"s2_ndcg@{top_k}", 0.0) for b in buckets]
+        fig.add_trace(
+            go.Bar(
+                name=VARIANT_LABELS["stage2_baseline"],
+                x=bucket_labels,
+                y=s2_vals,
+                marker_color=VARIANT_COLORS["stage2_baseline"],
+                text=[f"{val:.3f}" for val in s2_vals],
+                textposition="outside",
+            ),
+            row=1,
+            col=1,
+        )
+        for v in hist_variants:
+            hb = diagnostics[v]["history_length_breakdown"]
+            rr_vals = [hb.get(b, {}).get(f"rr_ndcg@{top_k}", 0.0) for b in buckets]
+            deltas = [hb.get(b, {}).get(f"delta_ndcg@{top_k}", 0.0) for b in buckets]
+            fig.add_trace(
+                go.Bar(
+                    name=VARIANT_LABELS[v],
+                    x=bucket_labels,
+                    y=rr_vals,
+                    marker_color=VARIANT_COLORS[v],
+                    text=[f"{val:.3f}<br>({d:+.3f})" for val, d in zip(rr_vals, deltas)],
+                    textposition="outside",
+                ),
+                row=1,
+                col=1,
+            )
+
+    if div_variants:
+        ref_d = diagnostics[div_variants[0]]["catalog_and_diversity"]
+        d_specs = []
+        if f"rr_catalog_coverage@{top_k}" in ref_d:
+            d_specs.append(("Coverage", f"s2_catalog_coverage@{top_k}", f"rr_catalog_coverage@{top_k}"))
+        if f"rr_gini@{top_k}" in ref_d:
+            d_specs.append(("Gini (↓ better)", f"s2_gini@{top_k}", f"rr_gini@{top_k}"))
+        if f"rr_ild@{top_k}" in ref_d:
+            d_specs.append(("ILD (Cosine Dist)", f"s2_ild@{top_k}", f"rr_ild@{top_k}"))
+
+        if d_specs:
+            d_labels = [s[0] for s in d_specs]
+            if any(s[1] in ref_d for s in d_specs):
+                s2_d = [ref_d.get(s[1], 0.0) for s in d_specs]
+                fig.add_trace(
+                    go.Bar(
+                        name=VARIANT_LABELS["stage2_baseline"],
+                        x=d_labels,
+                        y=s2_d,
+                        marker_color=VARIANT_COLORS["stage2_baseline"],
+                        text=[f"{val:.3f}" for val in s2_d],
+                        textposition="outside",
+                        showlegend=not bool(hist_variants),
+                    ),
+                    row=1,
+                    col=2,
+                )
+            for v in div_variants:
+                dv = diagnostics[v]["catalog_and_diversity"]
+                rr_d = [dv.get(s[2], 0.0) for s in d_specs]
+                nov_note = (
+                    f"<br>Novelty@{top_k}: {dv[f'rr_novelty@{top_k}']:.2f} "
+                    f"(S2: {dv.get(f's2_novelty@{top_k}', 0.0):.2f})"
+                    if f"rr_novelty@{top_k}" in dv
+                    else ""
+                )
+                fig.add_trace(
+                    go.Bar(
+                        name=VARIANT_LABELS[v],
+                        x=d_labels,
+                        y=rr_d,
+                        marker_color=VARIANT_COLORS[v],
+                        text=[f"{val:.3f}" for val in rr_d],
+                        textposition="outside",
+                        hovertext=[
+                            f"<b>{VARIANT_LABELS[v]}</b><br>{lbl}: {val:.4f}{nov_note}"
+                            for lbl, val in zip(d_labels, rr_d)
+                        ],
+                        hoverinfo="text",
+                        showlegend=not bool(hist_variants),
+                    ),
+                    row=1,
+                    col=2,
+                )
+
+    fig.update_yaxes(title_text=f"NDCG@{top_k}", range=[0, 0.75], row=1, col=1)
+    fig.update_yaxes(title_text="Metric Value", range=[0, 1.12], row=1, col=2)
+    fig.update_layout(
+        title="7. Watch-History Stratification & Catalog / Slate Diversity Guardrails",
+        barmode="group",
+        template="plotly_white",
+        height=440,
+        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
+        margin=dict(t=105, b=55),
     )
     return fig
 
@@ -620,12 +966,13 @@ def save_combined_html(figures: List[go.Figure], out_html: Path, title: str) -> 
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_html.write_text("\n".join(parts), encoding="utf-8")
     print(f"[Plotter] Saved interactive dashboard -> {out_html}")
-    
+
+
 if __name__ == "__main__":
-    import argparse
-    
     parser = argparse.ArgumentParser(
-        description="Plot reranker test metrics, 3A/3B diagnostics, and quantization parity JSONs with Plotly."
+        description="Plot reranker test metrics, 3A/3B/3C diagnostics, and quantization parity JSONs with Plotly.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--input-dir",
@@ -655,7 +1002,9 @@ if __name__ == "__main__":
         ("02_calibration_temp_scaling", build_calibration_fig(data["diagnostics"])),
         ("03_embedding_ablation", build_embedding_ablation_fig(data["diagnostics"], top_k=top_k)),
         ("04_causal_slot_bias", build_slot_bias_fig(data["diagnostics"])),
-        ("05_quantization_parity", build_parity_fig(data["parity"])),
+        ("05_quantization_parity", build_parity_fig(data["parity"], top_k=top_k)),
+        ("06_permutation_and_reordering", build_permutation_and_reordering_fig(data["diagnostics"], top_k=top_k)),
+        ("07_history_lift_and_diversity", build_history_and_diversity_fig(data["diagnostics"], top_k=top_k)),
     ]
     valid_figs = [(name, fig) for name, fig in named_figs if fig is not None]
 

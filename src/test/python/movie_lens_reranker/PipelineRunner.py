@@ -177,8 +177,13 @@ from movie_lens_reranker.export import (
 from movie_lens_reranker.ListwiseSFTTrainer import ListwiseSFTTrainer
 from movie_lens_reranker.RerankerPromptFormatter import RerankerPromptFormatter
 from movie_lens_reranker.reranker_metrics import (
+    compute_flipped_query_quantization_cost,
     compute_interaction_and_calibration_diagnostics,
+    compute_permutation_consistency_metrics,
+    extract_history_length_from_prompt,
     make_reranker_compute_metrics,
+    parse_prompt_candidates,
+    permute_prompt_candidates,
 )
 from movie_lens_reranker.prompts.prompt_helper import (
     Prompt_Type,
@@ -258,25 +263,31 @@ class PipelineRunner:
             ranker_metadata_dict["tier_weights"]
         )
         self.IPW_TIER_LOSS_WEIGHTS: Tuple[float, float, float] = (
-            0.85,
+            1.00,
             1.10,
-            1.35,
+            1.25,
         )
         self.FOCAL_GAMMA: float = 0.0
-        self.LISTWISE_LOSS_ALPHA: float = 0.90
+        self.LISTWISE_LOSS_ALPHA: float = 0.60
+        self.LLM_AUX_ALPHA: float = 0.35
         self.DISTILL_ALPHA: float = 0.0
+        self.COLLAB_DISTILL_ALPHA: float = 0.20
         self.DISTILL_TEMPERATURE: float = 1.0
-        self.SLOT_BALANCE_ALPHA: float = 0.25
+        self.SLOT_BALANCE_ALPHA: float = 0.15
+        self.SLOT_BALANCE_EMA_BETA: float = 0.02
         self.PROJECTOR_LR_MULT: float = 5.0
+        self.SLOT_BIAS_LR_MULT: float = 30.0
         self.COLLAB_INIT_SCALE: float = 0.0
         self.FILTER_NATURAL_HITS_TRAIN_VAL: bool = True
         self.NUM_CATALOG_USERS = ranker_metadata_dict["num_users"]
         self.RANKER_OUT_FEATURES = ranker_metadata_dict["out_dim"]
 
         # Bounds for periodic in-training eval, CPU is_unit_test tests, and HPO
+        # 60k x 1 epoch uses the same step budget (~920 steps/trial) as 20k x 3 epochs
+        # while exposing Qwen to 3x more unique user histories and Torso/Tail titles.
         self.MAX_CPU_TRAIN_SAMPLES = 16
-        self.MAX_ACTIVE_EVAL_SAMPLES = 2048 if self.USE_CUDA else 16
-        self.MAX_HPO_TRAIN_SAMPLES = 20_000 if self.USE_CUDA else 16
+        self.MAX_ACTIVE_EVAL_SAMPLES = 4096 if self.USE_CUDA else 16
+        self.MAX_HPO_TRAIN_SAMPLES = 60_000 if self.USE_CUDA else 16
         self.MAX_ONNX_VERIFY_SAMPLES = 256 if self.USE_CUDA else 8
         self.MAX_CPU_W8A8_TEST_SAMPLES = 500
 
@@ -582,12 +593,12 @@ class PipelineRunner:
                 early_stopping_patience = 6
             else:
                 train_batch_size = 4
-                eval_batch_size = 8
+                eval_batch_size = 4
                 grad_accum = 8
                 epochs = 1
                 evals_per_epoch = 8
-                n_trials = 3
-                early_stopping_patience = 3
+                n_trials = 2
+                early_stopping_patience = 6
         else:
             train_batch_size = 4
             eval_batch_size = 4
@@ -952,14 +963,18 @@ class PipelineRunner:
             tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
             focal_gamma=self.FOCAL_GAMMA,
             listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
+            llm_aux_alpha=self.LLM_AUX_ALPHA,
             eval_top_k=self.EVAL_TOP_K,
             eval_tier_weights=self.TIER_WEIGHTS,
             distill_alpha=self.DISTILL_ALPHA,
+            collab_distill_alpha=self.COLLAB_DISTILL_ALPHA,
             distill_temperature=self.DISTILL_TEMPERATURE,
             slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
+            slot_balance_ema_beta=self.SLOT_BALANCE_EMA_BETA,
             emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.2)),
             collab_init_scale=self.COLLAB_INIT_SCALE,
             projector_lr_mult=self.PROJECTOR_LR_MULT,
+            slot_bias_lr_mult=self.SLOT_BIAS_LR_MULT,
         )
 
         assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -1135,7 +1150,7 @@ class PipelineRunner:
                         "lora_dropout", 0.0, 0.1, step=0.05
                     ),
                     "learning_rate": trial.suggest_float(
-                        "learning_rate", 1.2e-4, 2.8e-4, log=True
+                        "learning_rate", 1.5e-4, 2.8e-4, log=True
                     ),
                     "weight_decay": trial.suggest_float(
                         "weight_decay", 0.0, 0.05
@@ -1216,14 +1231,18 @@ class PipelineRunner:
                 tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
                 focal_gamma=self.FOCAL_GAMMA,
                 listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
+                llm_aux_alpha=self.LLM_AUX_ALPHA,
                 eval_top_k=self.EVAL_TOP_K,
                 eval_tier_weights=self.TIER_WEIGHTS,
                 distill_alpha=self.DISTILL_ALPHA,
+                collab_distill_alpha=self.COLLAB_DISTILL_ALPHA,
                 distill_temperature=self.DISTILL_TEMPERATURE,
                 slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
+                slot_balance_ema_beta=self.SLOT_BALANCE_EMA_BETA,
                 emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.2)),
                 collab_init_scale=self.COLLAB_INIT_SCALE,
                 projector_lr_mult=self.PROJECTOR_LR_MULT,
+                slot_bias_lr_mult=self.SLOT_BIAS_LR_MULT,
             )
 
             assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -1238,6 +1257,23 @@ class PipelineRunner:
             else:
                 metrics = trainer.evaluate()
                 target_score = float(metrics[self.EVAL_PRIMARY_METRIC_NAME])
+
+            # Lightweight end-of-trial 3C permutation consistency check on rank 0 (~10s)
+            hpo_perm_diag: Optional[Dict[str, Any]] = None
+            if state.is_main_process:
+                hpo_perm_cap = 4 if self.is_unit_test else 256
+                hpo_perm_diag = self._run_hpo_permutation_consistency_diagnostic(
+                    trained_trainer=trainer,
+                    eval_dataset=self.eval_dataset,
+                    eval_qrels_dict=self.eval_qrels_dict,
+                    max_samples=hpo_perm_cap,
+                    batch_size=eval_batch_size,
+                )
+            if (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ):
+                torch.distributed.barrier()
 
             if state.is_main_process and os.path.exists(trial_output_dir):
                 shutil.rmtree(trial_output_dir, ignore_errors=True)
@@ -1255,17 +1291,16 @@ class PipelineRunner:
                         flush=True,
                     )
 
+                    best_payload = {
+                        "best_value": float(target_score),
+                        **self._build_run_metadata_dict(
+                            sampled_params, sched, meta_es_cb
+                        ),
+                    }
+                    if hpo_perm_diag is not None:
+                        best_payload["hpo_permutation_consistency"] = hpo_perm_diag
                     with open(self.best_params_path, "w", encoding="utf-8") as f:
-                        json.dump(
-                            {
-                                "best_value": float(target_score),
-                                **self._build_run_metadata_dict(
-                                    sampled_params, sched, meta_es_cb
-                                ),
-                            },
-                            f,
-                            indent=2,
-                        )
+                        json.dump(best_payload, f, indent=2)
                     print(
                         f"\n[Optuna HPO] New best trial {trial.number} ({target_score:.4f}) "
                         f"saved to {self.best_params_path}",
@@ -1929,12 +1964,22 @@ class PipelineRunner:
         else:
             query_tiers = np.arange(len(qrels_dict), dtype=np.int64) % 3
 
+        stage2_scores = (
+            np.asarray(eval_dataset["candidate_scores"], dtype=np.float64)
+            if (
+                eval_dataset is not None
+                and "candidate_scores" in eval_dataset.column_names
+            )
+            else None
+        )
+
         return make_reranker_compute_metrics(
             qrels_dict=qrels_dict,
             query_tiers=query_tiers,
             top_k=self.EVAL_TOP_K,
             candidate_labels=self.CANDIDATE_LABELS,
             tier_weights=self.TIER_WEIGHTS,
+            stage2_candidate_scores=stage2_scores,
         )
 
     def get_dataset(
@@ -2254,6 +2299,13 @@ class PipelineRunner:
             max_samples=eval_cap,
             training=True,
         )
+        if PartialState().is_main_process:
+            self._audit_prompt_tokenization_integrity(
+                self.train_dataset, "train", max_samples=2048
+            )
+            self._audit_prompt_tokenization_integrity(
+                self.eval_dataset, "validation", max_samples=4096
+            )
 
     def _verify_kaggle_t4x2_readiness(
             self,
@@ -2334,11 +2386,15 @@ class PipelineRunner:
             "primary_metric_name": self.PRIMARY_METRIC_NAME,
             "focal_gamma": self.FOCAL_GAMMA,
             "listwise_loss_alpha": self.LISTWISE_LOSS_ALPHA,
+            "llm_aux_alpha": self.LLM_AUX_ALPHA,
             "distill_alpha": self.DISTILL_ALPHA,
+            "collab_distill_alpha": self.COLLAB_DISTILL_ALPHA,
             "distill_temperature": self.DISTILL_TEMPERATURE,
             "slot_balance_alpha": self.SLOT_BALANCE_ALPHA,
+            "slot_balance_ema_beta": self.SLOT_BALANCE_EMA_BETA,
             "lr_scheduler_type": "cosine",
             "projector_lr_mult": self.PROJECTOR_LR_MULT,
+            "slot_bias_lr_mult": self.SLOT_BIAS_LR_MULT,
             "collab_init_scale": self.COLLAB_INIT_SCALE,
             "filter_natural_hits_train_val": self.FILTER_NATURAL_HITS_TRAIN_VAL,
             "tier_weights": list(self.TIER_WEIGHTS),
@@ -2590,6 +2646,9 @@ class PipelineRunner:
             f"[Test Phase] Prepared {len(test_dataset)} test examples ({time.monotonic() - t_step:.2f}s)",
             flush=True,
         )
+        test_prompt_integrity = self._audit_prompt_tokenization_integrity(
+            test_dataset, "test", max_samples=2048
+        )
 
         n_calib = 10 if self.is_unit_test else 24
         mode_lower = quantize_mode.lower()
@@ -2803,7 +2862,7 @@ class PipelineRunner:
                     diagnostics=diagnostics_by_variant,
                 )
 
-            # 3B: Calibration, Stage-2 Lift, and Causal-Mask Slot Bias diagnostics
+            # 3B: Calibration, Stage-2 Lift, Reordering, Bootstrap CI, History-Length & Diversity diagnostics
             stage2_scores = (
                 np.asarray(var_ds["candidate_scores"], dtype=np.float64)
                 if "candidate_scores" in var_ds.column_names
@@ -2814,6 +2873,19 @@ class PipelineRunner:
                 if "pos_tier" in var_ds.column_names
                 else np.arange(len(var_ds), dtype=np.int64) % 3
             )
+            var_cand_embs = (
+                np.asarray(
+                    [row["ranker_embs"][1:] for row in var_ds], dtype=np.float32
+                )
+                if (
+                    self.INCLUDE_RANKER_EMBEDDINGS
+                    and "ranker_embs" in var_ds.column_names
+                )
+                else None
+            )
+            var_cand_items, var_hist_lens = (
+                self._extract_prompt_metadata_for_diagnostics(var_ds)
+            )
             var_diag = compute_interaction_and_calibration_diagnostics(
                 candidate_scores=variant_log_probs,
                 qrels_dict=var_qrels,
@@ -2822,13 +2894,31 @@ class PipelineRunner:
                 candidate_labels=self.CANDIDATE_LABELS,
                 tier_weights=self.TIER_WEIGHTS,
                 stage2_candidate_scores=stage2_scores,
+                candidate_embs=var_cand_embs,
+                candidate_items=var_cand_items,
+                history_lengths=var_hist_lens,
+                n_bootstrap=200 if self.is_unit_test else 500,
+                bootstrap_seed=self.seed,
             )
+            if test_prompt_integrity:
+                var_diag["prompt_integrity"] = test_prompt_integrity
+            del var_cand_embs, var_cand_items, var_hist_lens
 
-            # 3A: Counterfactual Embedding Ablation (run once on fp32, or primary_key in unit tests)
+            # 3A & 3C: Counterfactual Embedding Ablation + Candidate Permutation Consistency
             if variant_name == ablation_target_variant:
                 ablation_cap = 4 if self.is_unit_test else 256
                 var_diag["embedding_ablation"] = (
                     self.run_embedding_ablation_diagnostic(
+                        onnx_path=onnx_path,
+                        dataset=var_ds,
+                        qrels_dict=var_qrels,
+                        base_log_probs=variant_log_probs,
+                        max_samples=min(ablation_cap, len(var_ds)),
+                        batch_size=var_batch_size,
+                    )
+                )
+                var_diag["permutation_consistency"] = (
+                    self.run_permutation_consistency_diagnostic(
                         onnx_path=onnx_path,
                         dataset=var_ds,
                         qrels_dict=var_qrels,
@@ -2859,14 +2949,65 @@ class PipelineRunner:
             bot_m = nat_brk.get("bottom_slot_rank_m")
             if nat_m and bot_m:
                 ndcg_k = f"ndcg@{self.EVAL_TOP_K}"
+                nat_cal = var_diag.get("calibration_natural_top_m_minus_1", {})
+                cal_tag = (
+                    f" | nat_ece={nat_cal['ece_10bin']:.4f} "
+                    f"nat_T*={nat_cal['optimal_temperature']:.3f} "
+                    f"nat_post_T_ece={nat_cal['post_temp_ece_10bin']:.4f}"
+                    if nat_cal
+                    else ""
+                )
                 print(
                     f"[DIAG_NATURAL_LIFT] variant={variant_name} "
                     f"natural_top19(n={nat_m['n']}): "
                     f"S2={nat_m[f's2_{ndcg_k}']:.4f} -> RR={nat_m[f'rr_{ndcg_k}']:.4f} "
                     f"(delta={nat_m[f'delta_{ndcg_k}']:+.4f}, P@1 {nat_m['s2_p1']:.3f}->{nat_m['rr_p1']:.3f}) | "
-                    f"bottom_slot(n={bot_m['n']}): RR={bot_m[f'rr_{ndcg_k}']:.4f}",
+                    f"bottom_slot(n={bot_m['n']}): RR={bot_m[f'rr_{ndcg_k}']:.4f}{cal_tag}",
                     flush=True,
                 )
+            reord_nat = var_diag.get("reordering_vs_stage2", {}).get(
+                "natural_top_m_minus_1", {}
+            )
+            boot_nat = (
+                var_diag.get("bootstrap_ci_vs_stage2", {})
+                .get("natural_top_m_minus_1", {})
+                .get(f"delta_ndcg@{self.EVAL_TOP_K}", {})
+            )
+            cat_div = var_diag.get("catalog_and_diversity", {})
+            if reord_nat or cat_div:
+                k_eval = self.EVAL_TOP_K
+                ci_tag = (
+                    f" CI95=[{boot_nat['ci95_lo']:+.4f},{boot_nat['ci95_hi']:+.4f}](p>0={boot_nat['p_gt_zero']:.2f})"
+                    if boot_nat
+                    else ""
+                )
+                print(
+                    f"[DIAG_REORDER_AND_DIVERSITY] variant={variant_name} "
+                    f"win={reord_nat.get('win_rate', 0.0):.3f} "
+                    f"loss={reord_nat.get('loss_rate', 0.0):.3f} "
+                    f"net_win={reord_nat.get('net_win_rate', 0.0):+.3f} "
+                    f"promo={reord_nat.get(f'top{k_eval}_promo_rate', 0.0):.3f} "
+                    f"demo={reord_nat.get(f'top{k_eval}_demo_rate', 0.0):.3f} "
+                    f"s2_rho={reord_nat.get('s2_spearman_rho', 0.0):.3f}{ci_tag} | "
+                    f"cov={cat_div.get(f'rr_catalog_coverage@{k_eval}', 0.0):.3f}(S2={cat_div.get(f's2_catalog_coverage@{k_eval}', 0.0):.3f}) "
+                    f"gini={cat_div.get(f'rr_gini@{k_eval}', 0.0):.3f}(S2={cat_div.get(f's2_gini@{k_eval}', 0.0):.3f}) "
+                    f"ild={cat_div.get(f'rr_ild@{k_eval}', 0.0):.3f}(S2={cat_div.get(f's2_ild@{k_eval}', 0.0):.3f}) "
+                    f"nov={cat_div.get(f'rr_novelty@{k_eval}', 0.0):.2f}(S2={cat_div.get(f's2_novelty@{k_eval}', 0.0):.2f})",
+                    flush=True,
+                )
+            hist_brk = var_diag.get("history_length_breakdown", {})
+            if hist_brk:
+                k_eval = self.EVAL_TOP_K
+                parts = [
+                    f"{b}(n={s['n']}): {s[f's2_ndcg@{k_eval}']:.3f}->{s[f'rr_ndcg@{k_eval}']:.3f}({s[f'delta_ndcg@{k_eval}']:+.3f})"
+                    for b, s in hist_brk.items()
+                    if s.get("n", 0) > 0
+                ]
+                if parts:
+                    print(
+                        f"[DIAG_HISTORY_LIFT] variant={variant_name} " + " | ".join(parts),
+                        flush=True,
+                    )
 
             if PartialState().is_main_process:
                 with open(
@@ -2925,6 +3066,7 @@ class PipelineRunner:
                 portable_ckpt_dir=ckpt_dir,
                 saved_logits_meta=saved_logits_meta,
                 eval_dataset=test_dataset,
+                eval_qrels_dict=test_qrels_dict,
                 include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
                 num_pt_examples=min(2, len(test_dataset)),
             )
@@ -2995,6 +3137,406 @@ class PipelineRunner:
             if self.INCLUDE_RANKER_EMBEDDINGS
             else None
         )
+
+    def _audit_prompt_tokenization_integrity(
+            self,
+            dataset: Dataset,
+            split_name: str,
+            max_samples: int = 2048,
+    ) -> Dict[str, Any]:
+        """
+        Audits tokenized prompt length distribution (`p50`, `p95`, `max`), right-truncation
+        rate at `MAX_SEQ_TOKEN_LENGTH`, and `<|vision_pad|>` placeholder survival rate so
+        silent candidate truncation is caught before training or serving.
+        """
+        n_total = len(dataset)
+        if n_total == 0 or "prompt" not in dataset.column_names:
+            return {}
+
+        n_check = min(int(max_samples), n_total)
+        if n_check < n_total:
+            step = max(1, n_total // n_check)
+            indices = list(range(0, n_total, step))[:n_check]
+            prompts = [dataset[i]["prompt"] for i in indices]
+        else:
+            prompts = list(dataset["prompt"])
+
+        enc = self.tokenizer(
+            prompts,
+            add_special_tokens=True,
+            padding=False,
+            truncation=False,
+        )
+        all_ids = enc["input_ids"]
+        lengths = np.asarray([len(ids) for ids in all_ids], dtype=np.int64)
+        max_len = int(self.MAX_SEQ_TOKEN_LENGTH)
+        n_trunc = int(np.sum(lengths > max_len))
+
+        expected_slots = (
+            (1 + self.NUM_CANDIDATES) if self.INCLUDE_RANKER_EMBEDDINGS else 0
+        )
+        n_missing_slots = 0
+        if expected_slots > 0:
+            emb_id = int(self.emb_token_id)
+            for ids in all_ids:
+                kept_ids = ids[:max_len]
+                if kept_ids.count(emb_id) < expected_slots:
+                    n_missing_slots += 1
+
+        report: Dict[str, Any] = {
+            "split": split_name,
+            "num_checked": len(prompts),
+            "total_split_rows": n_total,
+            "max_seq_token_length": max_len,
+            "seq_len_p50": int(np.percentile(lengths, 50)),
+            "seq_len_p95": int(np.percentile(lengths, 95)),
+            "seq_len_max": int(np.max(lengths)),
+            "num_truncated": n_trunc,
+            "truncation_rate": round(n_trunc / float(max(1, len(prompts))), 5),
+            "expected_emb_slots": expected_slots,
+            "num_missing_emb_slots": n_missing_slots,
+            "missing_emb_slot_rate": round(
+                n_missing_slots / float(max(1, len(prompts))), 5
+            ),
+        }
+        print(
+            f"[DIAG_PROMPT_INTEGRITY] split={split_name} n={report['num_checked']}/{n_total} "
+            f"seq_len(p50={report['seq_len_p50']}, p95={report['seq_len_p95']}, max={report['seq_len_max']}) "
+            f"trunc_rate={report['truncation_rate']:.4f} "
+            f"missing_emb_slot_rate={report['missing_emb_slot_rate']:.4f}",
+            flush=True,
+        )
+        if n_missing_slots > 0:
+            print(
+                f"[DIAG_PROMPT_INTEGRITY WARNING] {n_missing_slots}/{len(prompts)} prompts in "
+                f"'{split_name}' lost `<|vision_pad|>` slots after truncation at {max_len} tokens!",
+                file=sys.stderr,
+                flush=True,
+            )
+        return report
+
+    def _extract_prompt_metadata_for_diagnostics(
+            self,
+            dataset: Dataset,
+    ) -> Tuple[Optional[List[List[Any]]], List[int]]:
+        """
+        Single-pass extraction of per-query candidate item identifiers (using `candidate_ids`
+        column if present, otherwise canonical candidate strings from `prompt`) and rendered
+        watch-history lengths (for history-length lift stratification).
+        """
+        has_cand_ids = "candidate_ids" in dataset.column_names
+        has_hist_len = "history_len" in dataset.column_names
+        prompts = list(dataset["prompt"]) if "prompt" in dataset.column_names else []
+
+        cand_items: Optional[List[List[Any]]] = (
+            list(dataset["candidate_ids"]) if has_cand_ids else []
+        )
+        hist_lens: List[int] = (
+            [int(x) for x in dataset["history_len"]] if has_hist_len else []
+        )
+
+        if has_cand_ids and has_hist_len:
+            return cand_items, hist_lens
+
+        cand_items_valid = not has_cand_ids
+        for p in prompts:
+            if not has_cand_ids and cand_items_valid:
+                parsed = parse_prompt_candidates(
+                    p,
+                    self.CANDIDATE_LABELS,
+                    emb_placeholder_token=self.EMB_PLACEHOLDER_TOKEN,
+                )
+                if parsed is not None:
+                    cand_items.append(parsed["canonical_items"])
+                else:
+                    cand_items_valid = False
+                    cand_items = None
+            if not has_hist_len:
+                hist_lens.append(
+                    extract_history_length_from_prompt(
+                        p,
+                        candidate_labels=self.CANDIDATE_LABELS,
+                        emb_placeholder_token=self.EMB_PLACEHOLDER_TOKEN,
+                        max_history=self.MAX_PROMPT_HISTORY,
+                    )
+                )
+
+        return cand_items, hist_lens
+
+    def _build_permuted_prompts_and_embs(
+            self,
+            sub_ds: Dataset,
+            seed_offset: int = 2026,
+    ) -> Tuple[List[str], np.ndarray, np.ndarray, int]:
+        """
+        Builds one deterministic non-identity candidate permutation per row of `sub_ds`,
+        reordering both the prompt candidate lines and `ranker_embs[:, 1:, :]`.
+        Returns `(perm_prompts, perm_embs, perms_matrix, num_parsed_ok)`.
+        """
+        n_samples = len(sub_ds)
+        n_cands = self.NUM_CANDIDATES
+        rng = np.random.default_rng(self.seed + seed_offset)
+
+        orig_prompts = [row["prompt"] for row in sub_ds]
+        if self.INCLUDE_RANKER_EMBEDDINGS and "ranker_embs" in sub_ds.column_names:
+            real_embs = np.asarray(
+                [row["ranker_embs"] for row in sub_ds], dtype=np.float32
+            )
+        else:
+            real_embs = np.zeros(
+                (n_samples, 1 + n_cands, self.RANKER_OUT_FEATURES),
+                dtype=np.float32,
+            )
+
+        perms = np.empty((n_samples, n_cands), dtype=np.int64)
+        perm_prompts: List[str] = []
+        perm_embs = real_embs.copy()
+        ok_count = 0
+
+        for idx in range(n_samples):
+            p_vec = rng.permutation(n_cands)
+            if n_cands > 1 and np.all(p_vec == np.arange(n_cands)):
+                p_vec = np.roll(p_vec, 1)
+            new_prompt, ok = permute_prompt_candidates(
+                orig_prompts[idx],
+                self.CANDIDATE_LABELS,
+                p_vec.tolist(),
+                emb_placeholder_token=self.EMB_PLACEHOLDER_TOKEN,
+            )
+            if ok:
+                perms[idx] = p_vec
+                perm_prompts.append(new_prompt)
+                perm_embs[idx, 1:, :] = real_embs[idx, 1 + p_vec, :]
+                ok_count += 1
+            else:
+                perms[idx] = np.arange(n_cands, dtype=np.int64)
+                perm_prompts.append(orig_prompts[idx])
+
+        return perm_prompts, perm_embs, perms, ok_count
+
+    def _run_hpo_permutation_consistency_diagnostic(
+            self,
+            trained_trainer: ListwiseSFTTrainer,
+            eval_dataset: Dataset,
+            eval_qrels_dict: Dict[str, Dict[str, int]],
+            max_samples: int = 256,
+            batch_size: int = 4,
+    ) -> Dict[str, Any]:
+        """
+        End-of-trial HPO 3C Permutation Consistency check on `min(max_samples, len(eval_dataset))`
+        validation rows (~10s/trial on GPU) using the best loaded PyTorch model on rank 0.
+        """
+        sub_indices = self._select_stratified_subsample_indices(
+            dataset=eval_dataset,
+            max_samples=min(max_samples, len(eval_dataset)),
+            seed=self.seed,
+        )
+        sub_ds = eval_dataset.select(sub_indices)
+        sub_qrels = {
+            f"q_{new_idx}": eval_qrels_dict[f"q_{orig_idx}"]
+            for new_idx, orig_idx in enumerate(sub_indices)
+        }
+        n_samples = len(sub_ds)
+        if n_samples == 0:
+            return {"skipped": True, "reason": "Empty eval subset"}
+
+        perm_prompts, perm_embs, perms, ok_count = (
+            self._build_permuted_prompts_and_embs(sub_ds, seed_offset=2026)
+        )
+        if ok_count < n_samples:
+            return {
+                "skipped": True,
+                "reason": f"Only {ok_count}/{n_samples} prompts parsed for candidate permutation",
+            }
+
+        orig_prompts = [row["prompt"] for row in sub_ds]
+        if self.INCLUDE_RANKER_EMBEDDINGS and "ranker_embs" in sub_ds.column_names:
+            orig_embs = np.asarray(
+                [row["ranker_embs"] for row in sub_ds], dtype=np.float32
+            )
+        else:
+            orig_embs = np.zeros_like(perm_embs)
+
+        unwrapped = trained_trainer._unwrap_model(trained_trainer.model)
+        was_training = trained_trainer.model.training
+        orig_padding_side = self.tokenizer.padding_side
+        self.tokenizer.padding_side = "left"
+        trained_trainer.model.eval()
+        unwrapped.eval()
+        device = next(unwrapped.parameters()).device
+        cand_token_tensor = torch.tensor(
+            self.candidate_token_ids, device=device, dtype=torch.long
+        )
+        proj_mod = getattr(
+            unwrapped,
+            "ranker_emb_projector",
+            getattr(trained_trainer, "ranker_emb_projector", None),
+        )
+
+        def _score_prompts_pt(
+                prompts_list: List[str], embs_np: np.ndarray
+        ) -> np.ndarray:
+            batches = []
+            with torch.no_grad():
+                for s_idx in range(0, len(prompts_list), batch_size):
+                    e_idx = min(s_idx + batch_size, len(prompts_list))
+                    enc = self.tokenizer(
+                        prompts_list[s_idx:e_idx],
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
+                        max_length=self.MAX_SEQ_TOKEN_LENGTH,
+                    )
+                    in_ids = enc["input_ids"].to(device)
+                    attn_mask = enc["attention_mask"].to(device)
+                    emb_t = torch.tensor(
+                        embs_np[s_idx:e_idx], dtype=torch.float32, device=device
+                    )
+                    if self.INCLUDE_RANKER_EMBEDDINGS:
+                        trained_trainer._current_ranker_embs = emb_t
+                        trained_trainer._current_input_ids = in_ids
+                        trained_trainer._current_emb_keep_mask = None
+                    try:
+                        out = unwrapped(
+                            input_ids=in_ids,
+                            attention_mask=attn_mask,
+                            use_cache=False,
+                        )
+                    finally:
+                        trained_trainer._current_ranker_embs = None
+                        trained_trainer._current_input_ids = None
+                        trained_trainer._current_emb_keep_mask = None
+
+                    cand_logits = out.logits[:, -1, cand_token_tensor].float()
+                    if self.INCLUDE_RANKER_EMBEDDINGS and proj_mod is not None:
+                        with torch.amp.autocast(
+                            device_type=device.type, enabled=False
+                        ):
+                            if hasattr(proj_mod, "compute_collab_logits"):
+                                cand_logits = cand_logits + proj_mod.compute_collab_logits(
+                                    emb_t
+                                ).float()
+                            if hasattr(proj_mod, "compute_slot_bias"):
+                                cand_logits = (
+                                    cand_logits
+                                    + proj_mod.compute_slot_bias()
+                                    .to(device=device)
+                                    .float()
+                                    .unsqueeze(0)
+                                )
+                    lp = torch.log_softmax(cand_logits, dim=-1).cpu().numpy()
+                    batches.append(lp)
+            return np.concatenate(batches, axis=0)
+
+        try:
+            base_lp = _score_prompts_pt(orig_prompts, orig_embs)
+            perm_lp = _score_prompts_pt(perm_prompts, perm_embs)
+        finally:
+            self.tokenizer.padding_side = orig_padding_side
+            if was_training:
+                trained_trainer.model.train()
+
+        unperm_lp = np.empty_like(perm_lp)
+        for r in range(n_samples):
+            unperm_lp[r, perms[r]] = perm_lp[r]
+
+        metrics = compute_permutation_consistency_metrics(
+            base_log_probs=base_lp,
+            unpermuted_log_probs=unperm_lp,
+            top_k=self.EVAL_TOP_K,
+            qrels_dict=sub_qrels,
+            candidate_labels=self.CANDIDATE_LABELS,
+        )
+        print(
+            f"[HPO_PERM_CONSISTENCY] n={metrics.get('num_examples')} "
+            f"kendall_tau={metrics.get('mean_kendall_tau'):.4f} "
+            f"spearman_rho={metrics.get('mean_spearman_rho'):.4f} "
+            f"top1_agree={metrics.get('top1_agreement'):.4f} "
+            f"top{self.EVAL_TOP_K}_overlap={metrics.get(f'top{self.EVAL_TOP_K}_overlap'):.4f} "
+            f"mean_kl={metrics.get('mean_kl_divergence'):.4f}",
+            flush=True,
+        )
+        return metrics
+
+    def run_permutation_consistency_diagnostic(
+            self,
+            onnx_path: str,
+            dataset: Dataset,
+            qrels_dict: Dict[str, Dict[str, int]],
+            base_log_probs: Optional[np.ndarray] = None,
+            max_samples: int = 256,
+            batch_size: int = 4,
+    ) -> Dict[str, Any]:
+        """
+        3C Counterfactual Candidate Permutation Consistency on exported ONNX:
+        Randomly permutes each query's K candidates (both prompt lines and `ranker_embs[1:]`),
+        runs ONNX inference, un-permutes the output log-probs back to original candidate slots,
+        and measures Kendall's tau, Spearman's rho, Top-1 agreement, Top-K overlap, and KL.
+        """
+        sub_indices = self._select_stratified_subsample_indices(
+            dataset=dataset,
+            max_samples=min(max_samples, len(dataset)),
+            seed=self.seed,
+        )
+        sub_ds = dataset.select(sub_indices)
+        sub_qrels = {
+            f"q_{new_idx}": qrels_dict[f"q_{orig_idx}"]
+            for new_idx, orig_idx in enumerate(sub_indices)
+        }
+        n_samples = len(sub_ds)
+        if n_samples == 0:
+            return {"skipped": True, "reason": "Empty test subset"}
+
+        if base_log_probs is not None:
+            base_lp = np.asarray(base_log_probs, dtype=np.float32)[sub_indices]
+        else:
+            base_lp = self._run_onnx_batched_inference(
+                onnx_path=onnx_path,
+                dataset=sub_ds,
+                batch_size=batch_size,
+                include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
+            )
+
+        perm_prompts, perm_embs, perms, ok_count = (
+            self._build_permuted_prompts_and_embs(sub_ds, seed_offset=2026)
+        )
+        if ok_count < n_samples:
+            return {
+                "skipped": True,
+                "reason": f"Only {ok_count}/{n_samples} prompts parsed for candidate permutation",
+            }
+
+        perm_ds = Dataset.from_dict({"prompt": perm_prompts})
+        perm_lp = self._run_onnx_batched_inference(
+            onnx_path=onnx_path,
+            dataset=perm_ds,
+            batch_size=batch_size,
+            include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
+            override_ranker_embs=perm_embs if self.INCLUDE_RANKER_EMBEDDINGS else None,
+        )
+
+        unperm_lp = np.empty_like(perm_lp)
+        for r in range(n_samples):
+            unperm_lp[r, perms[r]] = perm_lp[r]
+
+        metrics = compute_permutation_consistency_metrics(
+            base_log_probs=base_lp,
+            unpermuted_log_probs=unperm_lp,
+            top_k=self.EVAL_TOP_K,
+            qrels_dict=sub_qrels,
+            candidate_labels=self.CANDIDATE_LABELS,
+        )
+        print(
+            f"[DIAG_PERMUTATION_CONSISTENCY] n={metrics.get('num_examples')} "
+            f"kendall_tau={metrics.get('mean_kendall_tau'):.4f} "
+            f"spearman_rho={metrics.get('mean_spearman_rho'):.4f} "
+            f"top1_agree={metrics.get('top1_agreement'):.4f} "
+            f"top{self.EVAL_TOP_K}_overlap={metrics.get(f'top{self.EVAL_TOP_K}_overlap'):.4f} "
+            f"mean_kl={metrics.get('mean_kl_divergence'):.4f} "
+            f"delta_ndcg@{self.EVAL_TOP_K}={metrics.get(f'delta_ndcg@{self.EVAL_TOP_K}', 0.0):+.4f}",
+            flush=True,
+        )
+        return metrics
 
     def run_embedding_ablation_diagnostic(
             self,
@@ -3082,14 +3624,14 @@ class PipelineRunner:
             top1_flip_rate = float(
                 np.mean(np.argmax(abl_lp, axis=-1) != base_top1)
             )
-            comp_key = self.PRIMARY_METRIC_NAME
+            bal_key = f"balanced_ndcg@{self.EVAL_TOP_K}"
             ndcg_key = f"ndcg@{self.EVAL_TOP_K}"
             entry = {
                 "mode": mode_name,
                 "num_examples": len(sub_ds),
-                f"ablation_{comp_key}": round(float(abl_m[comp_key]), 5),
-                f"delta_{comp_key}": round(
-                    float(abl_m[comp_key] - base_metrics[comp_key]), 5
+                f"ablation_{bal_key}": round(float(abl_m[bal_key]), 5),
+                f"delta_{bal_key}": round(
+                    float(abl_m[bal_key] - base_metrics[bal_key]), 5
                 ),
                 f"ablation_{ndcg_key}": round(float(abl_m[ndcg_key]), 5),
                 f"delta_{ndcg_key}": round(
@@ -3100,7 +3642,7 @@ class PipelineRunner:
             }
             print(
                 f"[DIAG_EMBEDDING_ABLATION] mode={mode_name} n={len(sub_ds)} "
-                f"delta_{comp_key}={entry[f'delta_{comp_key}']:+.4f} "
+                f"delta_{bal_key}={entry[f'delta_{bal_key}']:+.4f} "
                 f"delta_{ndcg_key}={entry[f'delta_{ndcg_key}']:+.4f} "
                 f"top1_flip_rate={top1_flip_rate:.4f} mean_kl={kl:.4f}",
                 flush=True,
@@ -3110,7 +3652,7 @@ class PipelineRunner:
         return {
             "num_examples": len(sub_ds),
             "baseline_composite_ndcg": round(
-                float(base_metrics[self.PRIMARY_METRIC_NAME]), 5
+                float(base_metrics[f"balanced_ndcg@{self.EVAL_TOP_K}"]), 5
             ),
             "baseline_ndcg": round(
                 float(base_metrics[f"ndcg@{self.EVAL_TOP_K}"]), 5
@@ -3124,6 +3666,7 @@ class PipelineRunner:
             portable_ckpt_dir: str,
             saved_logits_meta: Dict[str, Dict[str, str]],
             eval_dataset: Dataset,
+            eval_qrels_dict: Optional[Dict[str, Dict[str, int]]] = None,
             include_ranker_embeddings: bool = True,
             num_pt_examples: int = 2,
     ) -> Dict[str, Any]:
@@ -3234,11 +3777,13 @@ class PipelineRunner:
 
             shared_var_pos: List[int] = []
             shared_fp32_pos: List[int] = []
+            shared_orig_indices: List[int] = []
             for v_pos, orig_idx in enumerate(var_indices.tolist()):
                 f_pos = fp32_idx_to_pos.get(int(orig_idx))
                 if f_pos is not None:
                     shared_var_pos.append(v_pos)
                     shared_fp32_pos.append(f_pos)
+                    shared_orig_indices.append(int(orig_idx))
 
             var_aligned = var_log_probs[shared_var_pos]
             fp32_aligned = fp32_log_probs[shared_fp32_pos]
@@ -3254,6 +3799,31 @@ class PipelineRunner:
                 log_atol=log_atol,
                 check_first_n=len(shared_var_pos),
             )
+            if eval_qrels_dict is not None and len(shared_orig_indices) > 0:
+                shared_qrels = {
+                    f"q_{new_i}": eval_qrels_dict[f"q_{orig_idx}"]
+                    for new_i, orig_idx in enumerate(shared_orig_indices)
+                    if f"q_{orig_idx}" in eval_qrels_dict
+                }
+                if len(shared_qrels) == len(shared_orig_indices):
+                    flip_cost = compute_flipped_query_quantization_cost(
+                        quant_log_probs=var_aligned,
+                        fp32_log_probs=fp32_aligned,
+                        qrels_dict=shared_qrels,
+                        top_k=self.EVAL_TOP_K,
+                        candidate_labels=self.CANDIDATE_LABELS,
+                    )
+                    if flip_cost:
+                        var_entry["flipped_query_cost"] = flip_cost
+                        k_eval = self.EVAL_TOP_K
+                        print(
+                            f"[PARITY_FLIP_COST] comparison={comp_key} "
+                            f"flipped={flip_cost['n_flipped']}/{flip_cost['n_valid']}({flip_cost['flip_rate']:.2%}) "
+                            f"delta_ndcg@{k_eval}_on_flipped={flip_cost[f'delta_ndcg@{k_eval}_on_flipped']:+.4f} "
+                            f"delta_p1_on_flipped={flip_cost['delta_p1_on_flipped']:+.4f} "
+                            f"fp32_margin(flipped={flip_cost['mean_fp32_margin_on_flipped']:.4f} vs agreed={flip_cost['mean_fp32_margin_on_agreed']:.4f})",
+                            flush=True,
+                        )
             report["comparisons"][comp_key] = var_entry
             report["parity_errors"].extend(var_entry["errors"])
 

@@ -120,19 +120,22 @@ class ListwiseSFTTrainer(SFTTrainer):
         ranker_emb_dim: int = 24,
         emb_token_id: Optional[int] = None,
         candidate_token_ids: Optional[List[int]] = None,
-        tier_loss_weights: Tuple[float, float, float] = (0.85, 1.10, 1.35),
+        tier_loss_weights: Tuple[float, float, float] = (1.00, 1.10, 1.25),
         focal_gamma: float = 0.0,
-        listwise_loss_alpha: float = 0.90,
+        listwise_loss_alpha: float = 0.60,
+        llm_aux_alpha: float = 0.35,
         distill_alpha: float = 0.0,
+        collab_distill_alpha: float = 0.20,
         distill_temperature: float = 1.0,
-        slot_balance_alpha: float = 0.25,
-        slot_balance_ema_beta: float = 0.05,
+        slot_balance_alpha: float = 0.15,
+        slot_balance_ema_beta: float = 0.02,
         eval_top_k: int = 5,
         eval_tier_weights: Tuple[float, float, float] = (0.28, 0.34, 0.38),
         emb_dropout_prob: float = 0.0,
         projector_init_scale: float = 0.5,
         collab_init_scale: float = 0.0,
         projector_lr_mult: float = 5.0,
+        slot_bias_lr_mult: float = 30.0,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -147,7 +150,9 @@ class ListwiseSFTTrainer(SFTTrainer):
         self.tier_loss_weights = tier_loss_weights
         self.focal_gamma = float(focal_gamma)
         self.listwise_loss_alpha = float(listwise_loss_alpha)
+        self.llm_aux_alpha = float(llm_aux_alpha)
         self.distill_alpha = float(distill_alpha)
+        self.collab_distill_alpha = float(collab_distill_alpha)
         self.distill_temperature = float(distill_temperature)
         self.slot_balance_alpha = float(slot_balance_alpha)
         self.slot_balance_ema_beta = min(0.5, max(1e-3, float(slot_balance_ema_beta)))
@@ -157,6 +162,7 @@ class ListwiseSFTTrainer(SFTTrainer):
         self.projector_init_scale = float(projector_init_scale)
         self.collab_init_scale = float(collab_init_scale)
         self.projector_lr_mult = float(projector_lr_mult)
+        self.slot_bias_lr_mult = float(slot_bias_lr_mult)
 
         self._current_ranker_embs: Optional[torch.Tensor] = None
         self._current_input_ids: Optional[torch.Tensor] = None
@@ -241,29 +247,38 @@ class ListwiseSFTTrainer(SFTTrainer):
                 self.accelerator.scaler._scale.fill_(512.0)
 
     def create_optimizer(self):
-        """Gives `ranker_emb_projector` a dedicated higher LR (`projector_lr_mult * lr`) for fast alignment."""
+        """Gives `ranker_emb_projector` (`projector_lr_mult * lr`) and `slot_bias` (`slot_bias_lr_mult * lr`, 0 decay) dedicated LRs."""
         if self.optimizer is not None:
             return self.optimizer
-        if not self.include_ranker_embeddings or abs(self.projector_lr_mult - 1.0) < 1e-6:
+        if (
+            not self.include_ranker_embeddings
+            or (
+                abs(self.projector_lr_mult - 1.0) < 1e-6
+                and abs(self.slot_bias_lr_mult - 1.0) < 1e-6
+            )
+        ):
             return super().create_optimizer()
 
         opt_model = self.model
         decay_parameters = set(self.get_decay_parameter_names(opt_model))
         proj_lr = self.args.learning_rate * self.projector_lr_mult
+        slot_bias_lr = self.args.learning_rate * self.slot_bias_lr_mult
 
         base_decay, base_no_decay = [], []
         proj_decay, proj_no_decay = [], []
+        slot_bias_params = []
 
         for name, param in opt_model.named_parameters():
             if not param.requires_grad:
                 continue
+            is_slot_bias = name.endswith(".slot_bias") or name == "slot_bias"
+            if is_slot_bias:
+                slot_bias_params.append(param)
+                continue
             is_proj = "ranker_emb_projector" in name
-            is_scale = name.endswith(
-                (".scale", ".collab_scale", ".slot_bias")
-            ) or name in (
+            is_scale = name.endswith((".scale", ".collab_scale")) or name in (
                 "scale",
                 "collab_scale",
-                "slot_bias",
             )
             is_decay = (name in decay_parameters) and not is_scale
             if is_proj:
@@ -302,6 +317,14 @@ class ListwiseSFTTrainer(SFTTrainer):
                     "params": proj_no_decay,
                     "weight_decay": 0.0,
                     "lr": proj_lr,
+                }
+            )
+        if slot_bias_params:
+            optimizer_grouped_parameters.append(
+                {
+                    "params": slot_bias_params,
+                    "weight_decay": 0.0,
+                    "lr": slot_bias_lr,
                 }
             )
 
@@ -509,10 +532,13 @@ class ListwiseSFTTrainer(SFTTrainer):
                     dtype=torch.long,
                 )
                 pred_pos_logits = logits[batch_indices, pred_pos].float()
-                first_step_cand_logits = pred_pos_logits[:, cand_token_tensor]
+                llm_cand_logits = pred_pos_logits[:, cand_token_tensor]
+                collab_logits_raw: Optional[torch.Tensor] = None
+                collab_logits_masked: Optional[torch.Tensor] = None
 
-                # Add permutation-equivariant collaborative residual + per-slot bias calibration
-                # (mirrors OnnxExportableQwenReranker.forward exactly for <1e-5 export parity)
+                # Separate LLM + slot_bias branch from permutation-equivariant collaborative
+                # residual so both can be supervised cleanly without gradient starvation
+                # (sum mirrors OnnxExportableQwenReranker.forward for <1e-5 export parity).
                 if (
                     self.include_ranker_embeddings
                     and hasattr(self, "ranker_emb_projector")
@@ -525,30 +551,37 @@ class ListwiseSFTTrainer(SFTTrainer):
                     with torch.amp.autocast(
                         device_type=logits.device.type, enabled=False
                     ):
-                        if ranker_embs is not None and hasattr(
-                            proj_module, "compute_collab_logits"
-                        ):
-                            collab_logits = proj_module.compute_collab_logits(
-                                ranker_embs.to(
-                                    device=logits.device, dtype=torch.float32
-                                )
-                            )
-                            if emb_keep_mask is not None:
-                                collab_logits = collab_logits * emb_keep_mask.to(
-                                    device=collab_logits.device,
-                                    dtype=collab_logits.dtype,
-                                )
-                            first_step_cand_logits = (
-                                first_step_cand_logits + collab_logits
-                            )
                         # Slot bias cancels frozen lm_head letter priors even under emb dropout
                         if hasattr(proj_module, "compute_slot_bias"):
                             slot_bias = proj_module.compute_slot_bias().to(
                                 device=logits.device, dtype=torch.float32
                             )
-                            first_step_cand_logits = (
-                                first_step_cand_logits + slot_bias.unsqueeze(0)
+                            llm_cand_logits = llm_cand_logits + slot_bias.unsqueeze(0)
+
+                        if ranker_embs is not None and hasattr(
+                            proj_module, "compute_collab_logits"
+                        ):
+                            collab_logits_raw = proj_module.compute_collab_logits(
+                                ranker_embs.to(
+                                    device=logits.device, dtype=torch.float32
+                                )
                             )
+                            if emb_keep_mask is not None:
+                                collab_logits_masked = (
+                                    collab_logits_raw
+                                    * emb_keep_mask.to(
+                                        device=collab_logits_raw.device,
+                                        dtype=collab_logits_raw.dtype,
+                                    )
+                                )
+                            else:
+                                collab_logits_masked = collab_logits_raw
+
+                first_step_cand_logits = (
+                    llm_cand_logits + collab_logits_masked
+                    if collab_logits_masked is not None
+                    else llm_cand_logits
+                )
 
                 target_token_ids = labels[batch_indices, first_target_idx]
                 match_matrix = (
@@ -578,6 +611,7 @@ class ListwiseSFTTrainer(SFTTrainer):
                     per_sample_ce = -pos_log_probs * focal_factor
 
                     # Popularity tier IPW weighting (0=head, 1=torso, 2=tail)
+                    sample_tier_weights: Optional[torch.Tensor] = None
                     if pos_tier is not None:
                         tier_w_tensor = torch.tensor(
                             self.tier_loss_weights,
@@ -592,22 +626,44 @@ class ListwiseSFTTrainer(SFTTrainer):
 
                     listwise_focal_loss = per_sample_ce[valid_cand_row].mean()
 
-                    # Option A: Cross-Stage Score Distillation from Stage-2 candidate_scores
+                    # Direct 20-way listwise CE on Qwen's LLM branch (`llm_cand_logits`) on 100%
+                    # of batches so `collab_head` cannot starve the 24-layer LoRA backbone.
+                    llm_aux_loss = torch.tensor(
+                        0.0, device=logits.device, dtype=torch.float32
+                    )
+                    effective_llm_aux_alpha = 0.0
+                    if self.llm_aux_alpha > 0.0:
+                        llm_log_probs = F.log_softmax(llm_cand_logits, dim=-1)
+                        llm_per_sample_ce = -llm_log_probs[
+                            batch_indices, target_cand_idx
+                        ]
+                        if sample_tier_weights is not None:
+                            llm_per_sample_ce = (
+                                llm_per_sample_ce * sample_tier_weights
+                            )
+                        llm_aux_loss = llm_per_sample_ce[valid_cand_row].mean()
+                        effective_llm_aux_alpha = self.llm_aux_alpha
+
+                    # Stage-2 teacher distribution (row-wise z-scored candidate_scores)
+                    teacher_probs: Optional[torch.Tensor] = None
+                    tau = max(1e-3, self.distill_temperature)
+                    if candidate_scores is not None and (
+                        self.distill_alpha > 0.0 or self.collab_distill_alpha > 0.0
+                    ):
+                        scores_f = candidate_scores.to(
+                            device=logits.device, dtype=torch.float32
+                        )[valid_cand_row]
+                        mean_s = scores_f.mean(dim=-1, keepdim=True)
+                        std_s = scores_f.std(dim=-1, keepdim=True).clamp(min=1e-6)
+                        norm_scores = (scores_f - mean_s) / std_s
+                        teacher_probs = F.softmax(norm_scores / tau, dim=-1)
+
+                    # Option A: Full-model Cross-Stage Distillation (optional; default 0.0)
                     kd_loss = torch.tensor(
                         0.0, device=logits.device, dtype=torch.float32
                     )
                     effective_distill_alpha = 0.0
-                    if candidate_scores is not None and self.distill_alpha > 0.0:
-                        scores_f = candidate_scores.to(
-                            device=logits.device, dtype=torch.float32
-                        )[valid_cand_row]
-                        # Row-wise z-score normalization ensures invariant scale across queries
-                        mean_s = scores_f.mean(dim=-1, keepdim=True)
-                        std_s = scores_f.std(dim=-1, keepdim=True).clamp(min=1e-6)
-                        norm_scores = (scores_f - mean_s) / std_s
-
-                        tau = max(1e-3, self.distill_temperature)
-                        teacher_probs = F.softmax(norm_scores / tau, dim=-1)
+                    if teacher_probs is not None and self.distill_alpha > 0.0:
                         student_log_probs = F.log_softmax(
                             first_step_cand_logits[valid_cand_row] / tau, dim=-1
                         )
@@ -616,9 +672,27 @@ class ListwiseSFTTrainer(SFTTrainer):
                         ) * (tau ** 2)
                         effective_distill_alpha = self.distill_alpha
 
-                    # EMA-smoothed marginal slot-balance regularizer: penalizes persistent
-                    # static letter spikes ('N'/'P'/'T' vs 'B'/'D'/'F') and causal recency skew
-                    # without flattening sharp per-query predictions (gradient -> 0 when unbiased).
+                    # Decoupled Collab-Only Distillation: anchors `collab_head` to Stage-2's
+                    # exact ranking geometry (closing Head gap) while keeping Qwen's LLM branch
+                    # 100% free of Stage-2 popularity bias.
+                    collab_kd_loss = torch.tensor(
+                        0.0, device=logits.device, dtype=torch.float32
+                    )
+                    effective_collab_kd_alpha = 0.0
+                    if (
+                        teacher_probs is not None
+                        and collab_logits_raw is not None
+                        and self.collab_distill_alpha > 0.0
+                    ):
+                        collab_log_probs = F.log_softmax(
+                            collab_logits_raw[valid_cand_row] / tau, dim=-1
+                        )
+                        collab_kd_loss = F.kl_div(
+                            collab_log_probs, teacher_probs, reduction="batchmean"
+                        ) * (tau ** 2)
+                        effective_collab_kd_alpha = self.collab_distill_alpha
+
+                    # EMA-smoothed marginal slot-balance regularizer on combined logits
                     slot_balance_loss = torch.tensor(
                         0.0, device=logits.device, dtype=torch.float32
                     )
@@ -648,12 +722,18 @@ class ListwiseSFTTrainer(SFTTrainer):
                         self._running_slot_probs = p_tilde.detach().cpu()
 
                     supervised_weight = max(
-                        0.0, 1.0 - self.listwise_loss_alpha - effective_distill_alpha
+                        0.0,
+                        1.0
+                        - self.listwise_loss_alpha
+                        - effective_llm_aux_alpha
+                        - effective_distill_alpha,
                     )
                     total_loss = (
                         supervised_weight * base_sft_loss.float()
                         + self.listwise_loss_alpha * listwise_focal_loss.float()
+                        + effective_llm_aux_alpha * llm_aux_loss.float()
                         + effective_distill_alpha * kd_loss.float()
+                        + effective_collab_kd_alpha * collab_kd_loss.float()
                         + self.slot_balance_alpha * slot_balance_loss.float()
                     )
 
@@ -681,6 +761,58 @@ class ListwiseSFTTrainer(SFTTrainer):
                             sample_ndcg = in_top_k / torch.log2(ranks.float() + 1.0)
                             sample_mrr = in_top_k / ranks.float()
 
+                            # Branch-only NDCG@K, logit-std ratio, and rank correlation diagnostics
+                            v_llm = llm_cand_logits[valid_cand_row]
+                            llm_t_scores = v_llm.gather(
+                                1, valid_targets.unsqueeze(1)
+                            )
+                            llm_ranks = (v_llm > llm_t_scores).sum(dim=-1) + 1
+                            llm_ndcg = (
+                                (llm_ranks <= self.eval_top_k).float()
+                                / torch.log2(llm_ranks.float() + 1.0)
+                            )
+                            self._diag_accum["llm_ndcg_sum"] += llm_ndcg.sum().item()
+                            self._diag_accum["llm_std_sum"] += (
+                                v_llm.std(dim=-1).sum().item()
+                            )
+
+                            if collab_logits_raw is not None:
+                                v_col = collab_logits_raw[valid_cand_row]
+                                col_t_scores = v_col.gather(
+                                    1, valid_targets.unsqueeze(1)
+                                )
+                                col_ranks = (v_col > col_t_scores).sum(dim=-1) + 1
+                                col_ndcg = (
+                                    (col_ranks <= self.eval_top_k).float()
+                                    / torch.log2(col_ranks.float() + 1.0)
+                                )
+                                self._diag_accum["collab_ndcg_sum"] += (
+                                    col_ndcg.sum().item()
+                                )
+                                self._diag_accum["collab_std_sum"] += (
+                                    v_col.std(dim=-1).sum().item()
+                                )
+                                self._diag_accum["collab_samples"] += n_valid
+
+                                # Vectorized per-query Spearman rank correlation between branches
+                                n_c = v_llm.size(-1)
+                                if n_c > 1:
+                                    r_llm = torch.argsort(
+                                        torch.argsort(v_llm, dim=-1), dim=-1
+                                    ).float()
+                                    r_col = torch.argsort(
+                                        torch.argsort(v_col, dim=-1), dim=-1
+                                    ).float()
+                                    r_llm_c = r_llm - r_llm.mean(dim=-1, keepdim=True)
+                                    r_col_c = r_col - r_col.mean(dim=-1, keepdim=True)
+                                    denom = (
+                                        r_llm_c.norm(dim=-1) * r_col_c.norm(dim=-1)
+                                    ).clamp(min=1e-8)
+                                    rho = (r_llm_c * r_col_c).sum(dim=-1) / denom
+                                    self._diag_accum["branch_corr_sum"] += (
+                                        rho.sum().item()
+                                    )
+
                             self._diag_accum["n_samples"] += n_valid
                             self._diag_accum["n_steps"] += 1
                             self._diag_accum["ndcg_sum"] += sample_ndcg.sum().item()
@@ -696,8 +828,14 @@ class ListwiseSFTTrainer(SFTTrainer):
                             self._diag_accum["loss_lw_sum"] += (
                                 listwise_focal_loss.detach().float().item()
                             )
+                            self._diag_accum["loss_llm_aux_sum"] += (
+                                llm_aux_loss.detach().float().item()
+                            )
                             self._diag_accum["loss_kd_sum"] += (
                                 kd_loss.detach().float().item()
+                            )
+                            self._diag_accum["loss_collab_kd_sum"] += (
+                                collab_kd_loss.detach().float().item()
                             )
                             self._diag_accum["loss_slot_sum"] += (
                                 slot_balance_loss.detach().float().item()
@@ -764,8 +902,16 @@ class ListwiseSFTTrainer(SFTTrainer):
             "top1_sum": 0.0,
             "loss_sft_sum": 0.0,
             "loss_lw_sum": 0.0,
+            "loss_llm_aux_sum": 0.0,
             "loss_kd_sum": 0.0,
+            "loss_collab_kd_sum": 0.0,
             "loss_slot_sum": 0.0,
+            "llm_ndcg_sum": 0.0,
+            "collab_ndcg_sum": 0.0,
+            "llm_std_sum": 0.0,
+            "collab_std_sum": 0.0,
+            "branch_corr_sum": 0.0,
+            "collab_samples": 0.0,
             "proj_grad_norm_sum": 0.0,
             "proj_grad_steps": 0.0,
             "proj_emb_norm_sum": 0.0,
@@ -833,8 +979,46 @@ class ListwiseSFTTrainer(SFTTrainer):
             "train_cand_logit_std": round(acc["std_sum"] / n_samples, 5),
             "train_cand_top1_prob": round(acc["top1_sum"] / n_samples, 5),
             "loss_sft_raw": round(acc["loss_sft_sum"] / n_steps, 5),
+            f"train_llm_only_ndcg@{k}": round(acc["llm_ndcg_sum"] / n_samples, 5),
+            f"train_collab_only_ndcg@{k}": round(
+                acc["collab_ndcg_sum"] / max(1.0, acc["collab_samples"]), 5
+            )
+            if acc["collab_samples"] > 0
+            else 0.0,
+            f"train_branch_synergy_ndcg@{k}": round(
+                overall_ndcg
+                - max(
+                    acc["llm_ndcg_sum"] / n_samples,
+                    (
+                        acc["collab_ndcg_sum"] / max(1.0, acc["collab_samples"])
+                        if acc["collab_samples"] > 0
+                        else 0.0
+                    ),
+                ),
+                5,
+            ),
+            "train_llm_logit_std": round(acc["llm_std_sum"] / n_samples, 5),
+            "train_collab_logit_std": round(
+                acc["collab_std_sum"] / max(1.0, acc["collab_samples"]), 5
+            )
+            if acc["collab_samples"] > 0
+            else 0.0,
+            "train_branch_std_ratio": round(
+                (acc["llm_std_sum"] / n_samples)
+                / max(1e-6, acc["collab_std_sum"] / max(1.0, acc["collab_samples"])),
+                5,
+            )
+            if acc["collab_samples"] > 0
+            else 0.0,
+            "train_branch_rank_corr": round(
+                acc["branch_corr_sum"] / max(1.0, acc["collab_samples"]), 5
+            )
+            if acc["collab_samples"] > 0
+            else 0.0,
             "loss_listwise_raw": round(acc["loss_lw_sum"] / n_steps, 5),
+            "loss_llm_aux_raw": round(acc["loss_llm_aux_sum"] / n_steps, 5),
             "loss_distill_raw": round(acc["loss_kd_sum"] / n_steps, 5),
+            "loss_collab_kd_raw": round(acc["loss_collab_kd_sum"] / n_steps, 5),
             "loss_slot_raw": round(acc["loss_slot_sum"] / n_steps, 5),
         }
 
