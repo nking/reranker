@@ -1,0 +1,12 @@
+name: "qwen listwise reranker passages prompt (per-candidate readout)"
+version: "2.1.0"
+author: "Nichole"
+created_at: "2026-12-07"
+
+model_config:
+  model: "Qwen/Qwen2.5-0.5B-Instruct"
+
+history_template: "- {{ title }} | {{ genres }} | ({{ rating }}/5) | {{ recency }}"
+candidate_template: "[{{ label }}] {{ title }} | {{ genres }} {{ cand_emb }}"
+
+eval_dataset_id: ""

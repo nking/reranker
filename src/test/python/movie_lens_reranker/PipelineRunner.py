@@ -170,7 +170,6 @@ from movie_lens_reranker.UserHistory import UserHistory
 from movie_lens_reranker.util import read_movie_tiers
 from movie_lens_reranker.export import (
     export_from_reusable_checkpoint,
-    export_to_triton_onnx,
     load_reusable_checkpoint_in_memory,
     save_reusable_checkpoint,
 )
@@ -220,7 +219,7 @@ class PipelineRunner:
         self.token = get_hf_token()
         self.seed = seed
 
-        self.yaml_version = "2.0.0"
+        self.yaml_version = "2.1.0"
         self.query_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.QUERY)
         self.passages_yaml_path = get_yaml_prompt_path_latest(Prompt_Type.PASSAGES)
 
@@ -267,18 +266,34 @@ class PipelineRunner:
             1.10,
             1.25,
         )
-        self.FOCAL_GAMMA: float = 0.0
-        self.LISTWISE_LOSS_ALPHA: float = 0.60
-        self.LLM_AUX_ALPHA: float = 0.35
-        self.DISTILL_ALPHA: float = 0.0
-        self.COLLAB_DISTILL_ALPHA: float = 0.20
+        self.LISTWISE_LOSS_ALPHA: float = 0.70
+        self.LLM_AUX_ALPHA: float = 0.30
+        self.COLLAB_DISTILL_ALPHA: float = 0.15
+        self.COLLAB_WARMUP_RATIO: float = 0.25
+        self.COLLAB_RAMP_RATIO: float = 0.25
         self.DISTILL_TEMPERATURE: float = 1.0
-        self.SLOT_BALANCE_ALPHA: float = 0.15
+        self.SLOT_BALANCE_ALPHA: float = 0.05
         self.SLOT_BALANCE_EMA_BETA: float = 0.02
         self.PROJECTOR_LR_MULT: float = 5.0
-        self.SLOT_BIAS_LR_MULT: float = 30.0
-        self.COLLAB_INIT_SCALE: float = 0.0
+        self.SLOT_BIAS_LR_MULT: float = 10.0
         self.FILTER_NATURAL_HITS_TRAIN_VAL: bool = True
+
+        # Guard: per-candidate causal readout requires `{{ cand_emb }}` at the END
+        # of each candidate line (after `{{ title }}`) so its hidden state attends to full metadata.
+        if os.path.exists(self.passages_yaml_path):
+            passages_txt = Path(self.passages_yaml_path).read_text(encoding="utf-8")
+            cand_line = next(
+                (ln for ln in passages_txt.splitlines() if ln.strip().startswith("candidate_template:")),
+                "",
+            )
+            pos_title = cand_line.find("title")
+            pos_emb = cand_line.find("cand_emb")
+            if pos_title >= 0 and pos_emb >= 0 and pos_emb < pos_title:
+                raise ValueError(
+                    f"Per-candidate readout requires `{{{{ cand_emb }}}}` AFTER `{{{{ title }}}}` "
+                    f"in {self.passages_yaml_path}, got: {cand_line.strip()}. "
+                    "Install passages-v2.1.0.yaml / query-v2.1.0.yaml in your prompts directory."
+                )
         self.NUM_CATALOG_USERS = ranker_metadata_dict["num_users"]
         self.RANKER_OUT_FEATURES = ranker_metadata_dict["out_dim"]
 
@@ -961,20 +976,19 @@ class PipelineRunner:
             emb_token_id=self.emb_token_id,
             candidate_token_ids=self.candidate_token_ids,
             tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
-            focal_gamma=self.FOCAL_GAMMA,
             listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
             llm_aux_alpha=self.LLM_AUX_ALPHA,
             eval_top_k=self.EVAL_TOP_K,
             eval_tier_weights=self.TIER_WEIGHTS,
-            distill_alpha=self.DISTILL_ALPHA,
             collab_distill_alpha=self.COLLAB_DISTILL_ALPHA,
             distill_temperature=self.DISTILL_TEMPERATURE,
             slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
             slot_balance_ema_beta=self.SLOT_BALANCE_EMA_BETA,
             emb_dropout_prob=float(hyperparams.get("emb_dropout_prob", 0.2)),
-            collab_init_scale=self.COLLAB_INIT_SCALE,
             projector_lr_mult=self.PROJECTOR_LR_MULT,
             slot_bias_lr_mult=self.SLOT_BIAS_LR_MULT,
+            collab_warmup_ratio=self.COLLAB_WARMUP_RATIO,
+            collab_ramp_ratio=self.COLLAB_RAMP_RATIO,
         )
 
         assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -1036,11 +1050,11 @@ class PipelineRunner:
                 if assert_saved_checkpoint:
                     self._assert_loaded_model_is_equal(
                         trained_trainer=trainer,
+                        checkpoint_dir=self.portable_ckpt_dir,
                         save_to_triton_onnx_path=self.triton_onnx_path,
                         test_dataset=self.eval_dataset,
                         eval_qrels_dict=self.eval_qrels_dict,
                         include_ranker_embeddings=self.INCLUDE_RANKER_EMBEDDINGS,
-                        training_hyperparams_path=self.train_params_path,
                     )
 
             return metrics
@@ -1229,20 +1243,19 @@ class PipelineRunner:
                 emb_token_id=self.emb_token_id,
                 candidate_token_ids=self.candidate_token_ids,
                 tier_loss_weights=self.IPW_TIER_LOSS_WEIGHTS,
-                focal_gamma=self.FOCAL_GAMMA,
                 listwise_loss_alpha=self.LISTWISE_LOSS_ALPHA,
                 llm_aux_alpha=self.LLM_AUX_ALPHA,
                 eval_top_k=self.EVAL_TOP_K,
                 eval_tier_weights=self.TIER_WEIGHTS,
-                distill_alpha=self.DISTILL_ALPHA,
                 collab_distill_alpha=self.COLLAB_DISTILL_ALPHA,
                 distill_temperature=self.DISTILL_TEMPERATURE,
                 slot_balance_alpha=self.SLOT_BALANCE_ALPHA,
                 slot_balance_ema_beta=self.SLOT_BALANCE_EMA_BETA,
                 emb_dropout_prob=float(sampled_params.get("emb_dropout_prob", 0.2)),
-                collab_init_scale=self.COLLAB_INIT_SCALE,
                 projector_lr_mult=self.PROJECTOR_LR_MULT,
                 slot_bias_lr_mult=self.SLOT_BIAS_LR_MULT,
+                collab_warmup_ratio=self.COLLAB_WARMUP_RATIO,
+                collab_ramp_ratio=self.COLLAB_RAMP_RATIO,
             )
 
             assert len(trainer.eval_dataset) == len(self.eval_qrels_dict), (
@@ -1940,19 +1953,7 @@ class PipelineRunner:
     def _preprocess_logits_for_metrics(self, logits, labels):
         if isinstance(logits, tuple):
             logits = logits[0]
-        if logits.ndim == 2:
-            return logits
-
-        first_target_idx = (labels != -100).int().argmax(dim=-1)
-        pred_pos = (first_target_idx - 1).clamp(min=0)
-
-        batch_indices = torch.arange(logits.size(0), device=logits.device)
-        first_step_logits = logits[batch_indices, pred_pos]
-
-        cand_token_tensor = torch.tensor(
-            self.candidate_token_ids, device=logits.device
-        )
-        return first_step_logits[:, cand_token_tensor]
+        return logits
 
     def _make_compute_metrics(
             self,
@@ -2082,11 +2083,11 @@ class PipelineRunner:
     def _assert_loaded_model_is_equal(
             self,
             trained_trainer: ListwiseSFTTrainer,
+            checkpoint_dir: str,
             save_to_triton_onnx_path: str,
             test_dataset: Dataset,
             eval_qrels_dict: Dict[str, Dict[str, int]],
             include_ranker_embeddings: bool,
-            training_hyperparams_path: Optional[str] = None,
     ):
         verify_ds, verify_qrels = self._subsample_dataset_and_qrels(
             test_dataset,
@@ -2104,132 +2105,40 @@ class PipelineRunner:
         finally:
             trained_trainer.compute_metrics = orig_compute_metrics
 
-        q_path = Path(self.query_yaml_path)
-        y_path = Path(self.passages_yaml_path)
-        yaml_paths = [q_path, y_path]
-
-        onnx_path = export_to_triton_onnx(
-            trained_trainer=trained_trainer,
-            tokenizer=self.tokenizer,
-            model_init_kwargs=self.model_init_kwargs,
-            emb_token_id=self.emb_token_id,
-            candidate_token_ids=self.candidate_token_ids,
-            top_k=self.NUM_CANDIDATES,
-            ranker_emb_dim=self.RANKER_OUT_FEATURES,
-            candidate_labels=self.CANDIDATE_LABELS,
-            base_model_path=self.base_model_path,
+        onnx_path = export_from_reusable_checkpoint(
+            checkpoint_dir=checkpoint_dir,
             triton_model_dir=save_to_triton_onnx_path,
-            include_ranker_embeddings=include_ranker_embeddings,
-            training_hyperparams_path=training_hyperparams_path,
-            yaml_paths=yaml_paths,
+            base_model_path=self.base_model_path,
+            model_init_kwargs=self.model_init_kwargs,
+            quantize_mode="fp32",
         )
         assert os.path.exists(onnx_path)
         assert os.path.exists(
             os.path.join(save_to_triton_onnx_path, "config.pbtxt")
         )
 
-        available_providers = ort.get_available_providers()
-        providers = (
-            ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if self.USE_CUDA and "CUDAExecutionProvider" in available_providers
-            else ["CPUExecutionProvider"]
+        onnx_cand_log_probs = self._run_onnx_batched_inference(
+            onnx_path=onnx_path,
+            dataset=verify_ds,
+            batch_size=max(1, trained_trainer.args.per_device_eval_batch_size),
+            include_ranker_embeddings=include_ranker_embeddings,
+            parallel_gpus=False,
         )
-        sess = ort.InferenceSession(onnx_path, providers=providers)
 
-        orig_padding_side = self.tokenizer.padding_side
-        self.tokenizer.padding_side = "left"
-        try:
-            prompts = [row["prompt"] for row in verify_ds]
-            n_samples = len(prompts)
-            if include_ranker_embeddings:
-                ranker_embs_np = np.asarray(
-                    [row["ranker_embs"] for row in verify_ds], dtype=np.float32
+        enc0 = self.tokenizer(verify_ds[0]["prompt"], return_tensors="pt", padding=False)
+        pt_log_probs0 = (
+            trained_trainer.score_batch_in_eval(
+                input_ids=enc0["input_ids"],
+                attention_mask=enc0["attention_mask"],
+                ranker_embs=torch.tensor(
+                    [verify_ds[0]["ranker_embs"]], dtype=torch.float32
                 )
-            else:
-                ranker_embs_np = np.zeros(
-                    (
-                        n_samples,
-                        1 + self.NUM_CANDIDATES,
-                        self.RANKER_OUT_FEATURES,
-                    ),
-                    dtype=np.float32,
-                )
-
-            batch_size = max(
-                1, trained_trainer.args.per_device_eval_batch_size
-            )
-            onnx_batches = []
-            for start_idx in range(0, n_samples, batch_size):
-                end_idx = min(start_idx + batch_size, n_samples)
-                enc_batch = self.tokenizer(
-                    prompts[start_idx:end_idx],
-                    return_tensors="np",
-                    padding=True,
-                    truncation=True,
-                    max_length=self.MAX_SEQ_TOKEN_LENGTH,
-                )
-                batch_out = sess.run(
-                    ["candidate_log_probs"],
-                    {
-                        "input_ids": enc_batch["input_ids"].astype(np.int64),
-                        "attention_mask": enc_batch["attention_mask"].astype(
-                            np.int64
-                        ),
-                        "ranker_embs": ranker_embs_np[start_idx:end_idx],
-                    },
-                )[0]
-                onnx_batches.append(batch_out)
-
-            onnx_cand_log_probs = np.concatenate(onnx_batches, axis=0)
-            assert onnx_cand_log_probs.shape == (
-                n_samples,
-                self.NUM_CANDIDATES,
-            )
-        finally:
-            self.tokenizer.padding_side = orig_padding_side
-            del sess
-            gc.collect()
-
-        trained_model = trained_trainer.model
-        trained_model.eval()
-        device = next(trained_model.parameters()).device
-        enc0 = self.tokenizer(prompts[0], return_tensors="pt", padding=False)
-        eval_inputs0 = {k: v.to(device) for k, v in enc0.items()}
-
-        with torch.no_grad():
-            if include_ranker_embeddings:
-                trained_trainer._current_ranker_embs = torch.tensor(
-                    ranker_embs_np[0:1], dtype=torch.float32, device=device
-                )
-                trained_trainer._current_input_ids = eval_inputs0["input_ids"]
-            pt_out0 = trained_model(**eval_inputs0)
-            cand_token_tensor = torch.tensor(
-                self.candidate_token_ids, device=device
-            )
-            pt_cand_logits0 = pt_out0.logits[0, -1, cand_token_tensor].float()
-            if include_ranker_embeddings:
-                proj_mod = getattr(
-                    trained_trainer._unwrap_model(trained_model),
-                    "ranker_emb_projector",
-                    getattr(trained_trainer, "ranker_emb_projector", None),
-                )
-                if proj_mod is not None:
-                    if hasattr(proj_mod, "compute_collab_logits"):
-                        pt_cand_logits0 = pt_cand_logits0 + proj_mod.compute_collab_logits(
-                            torch.tensor(
-                                ranker_embs_np[0:1],
-                                dtype=torch.float32,
-                                device=device,
-                            )
-                        )[0].float()
-                    if hasattr(proj_mod, "compute_slot_bias"):
-                        pt_cand_logits0 = (
-                            pt_cand_logits0
-                            + proj_mod.compute_slot_bias().to(device=device).float()
-                        )
-            pt_log_probs0 = (
-                torch.log_softmax(pt_cand_logits0, dim=-1).cpu().numpy()
-            )
+                if include_ranker_embeddings
+                else None,
+            )[0]
+            .cpu()
+            .numpy()
+        )
 
         if not self.use_qlora_4bit:
             np.testing.assert_allclose(
@@ -2384,18 +2293,18 @@ class PipelineRunner:
             "num_catalog_movies": self.num_catalog_movies,
             "num_catalog_users": self.NUM_CATALOG_USERS,
             "primary_metric_name": self.PRIMARY_METRIC_NAME,
-            "focal_gamma": self.FOCAL_GAMMA,
+            "readout_mode": "per_candidate",
             "listwise_loss_alpha": self.LISTWISE_LOSS_ALPHA,
             "llm_aux_alpha": self.LLM_AUX_ALPHA,
-            "distill_alpha": self.DISTILL_ALPHA,
             "collab_distill_alpha": self.COLLAB_DISTILL_ALPHA,
+            "collab_warmup_ratio": self.COLLAB_WARMUP_RATIO,
+            "collab_ramp_ratio": self.COLLAB_RAMP_RATIO,
             "distill_temperature": self.DISTILL_TEMPERATURE,
             "slot_balance_alpha": self.SLOT_BALANCE_ALPHA,
             "slot_balance_ema_beta": self.SLOT_BALANCE_EMA_BETA,
             "lr_scheduler_type": "cosine",
             "projector_lr_mult": self.PROJECTOR_LR_MULT,
             "slot_bias_lr_mult": self.SLOT_BIAS_LR_MULT,
-            "collab_init_scale": self.COLLAB_INIT_SCALE,
             "filter_natural_hits_train_val": self.FILTER_NATURAL_HITS_TRAIN_VAL,
             "tier_weights": list(self.TIER_WEIGHTS),
             "ipw_tier_loss_weights": list(self.IPW_TIER_LOSS_WEIGHTS),
@@ -3357,75 +3266,36 @@ class PipelineRunner:
         else:
             orig_embs = np.zeros_like(perm_embs)
 
-        unwrapped = trained_trainer._unwrap_model(trained_trainer.model)
-        was_training = trained_trainer.model.training
         orig_padding_side = self.tokenizer.padding_side
         self.tokenizer.padding_side = "left"
-        trained_trainer.model.eval()
-        unwrapped.eval()
-        device = next(unwrapped.parameters()).device
-        cand_token_tensor = torch.tensor(
-            self.candidate_token_ids, device=device, dtype=torch.long
-        )
-        proj_mod = getattr(
-            unwrapped,
-            "ranker_emb_projector",
-            getattr(trained_trainer, "ranker_emb_projector", None),
-        )
 
         def _score_prompts_pt(
                 prompts_list: List[str], embs_np: np.ndarray
         ) -> np.ndarray:
             batches = []
-            with torch.no_grad():
-                for s_idx in range(0, len(prompts_list), batch_size):
-                    e_idx = min(s_idx + batch_size, len(prompts_list))
-                    enc = self.tokenizer(
-                        prompts_list[s_idx:e_idx],
-                        return_tensors="pt",
-                        padding=True,
-                        truncation=True,
-                        max_length=self.MAX_SEQ_TOKEN_LENGTH,
-                    )
-                    in_ids = enc["input_ids"].to(device)
-                    attn_mask = enc["attention_mask"].to(device)
-                    emb_t = torch.tensor(
-                        embs_np[s_idx:e_idx], dtype=torch.float32, device=device
-                    )
-                    if self.INCLUDE_RANKER_EMBEDDINGS:
-                        trained_trainer._current_ranker_embs = emb_t
-                        trained_trainer._current_input_ids = in_ids
-                        trained_trainer._current_emb_keep_mask = None
-                    try:
-                        out = unwrapped(
-                            input_ids=in_ids,
-                            attention_mask=attn_mask,
-                            use_cache=False,
+            for s_idx in range(0, len(prompts_list), batch_size):
+                e_idx = min(s_idx + batch_size, len(prompts_list))
+                enc = self.tokenizer(
+                    prompts_list[s_idx:e_idx],
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=self.MAX_SEQ_TOKEN_LENGTH,
+                )
+                lp = (
+                    trained_trainer.score_batch_in_eval(
+                        input_ids=enc["input_ids"],
+                        attention_mask=enc["attention_mask"],
+                        ranker_embs=torch.tensor(
+                            embs_np[s_idx:e_idx], dtype=torch.float32
                         )
-                    finally:
-                        trained_trainer._current_ranker_embs = None
-                        trained_trainer._current_input_ids = None
-                        trained_trainer._current_emb_keep_mask = None
-
-                    cand_logits = out.logits[:, -1, cand_token_tensor].float()
-                    if self.INCLUDE_RANKER_EMBEDDINGS and proj_mod is not None:
-                        with torch.amp.autocast(
-                            device_type=device.type, enabled=False
-                        ):
-                            if hasattr(proj_mod, "compute_collab_logits"):
-                                cand_logits = cand_logits + proj_mod.compute_collab_logits(
-                                    emb_t
-                                ).float()
-                            if hasattr(proj_mod, "compute_slot_bias"):
-                                cand_logits = (
-                                    cand_logits
-                                    + proj_mod.compute_slot_bias()
-                                    .to(device=device)
-                                    .float()
-                                    .unsqueeze(0)
-                                )
-                    lp = torch.log_softmax(cand_logits, dim=-1).cpu().numpy()
-                    batches.append(lp)
+                        if self.INCLUDE_RANKER_EMBEDDINGS
+                        else None,
+                    )
+                    .cpu()
+                    .numpy()
+                )
+                batches.append(lp)
             return np.concatenate(batches, axis=0)
 
         try:
@@ -3433,8 +3303,6 @@ class PipelineRunner:
             perm_lp = _score_prompts_pt(perm_prompts, perm_embs)
         finally:
             self.tokenizer.padding_side = orig_padding_side
-            if was_training:
-                trained_trainer.model.train()
 
         unperm_lp = np.empty_like(perm_lp)
         for r in range(n_samples):

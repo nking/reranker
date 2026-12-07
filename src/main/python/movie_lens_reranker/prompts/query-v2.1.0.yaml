@@ -1,7 +1,7 @@
-name: "qwen listwise reranker query prompt"
-version: "2.0.0"
+name: "qwen listwise reranker query prompt (per-candidate readout)"
+version: "2.1.0"
 author: "Nichole"
-created_at: "2026-11-05"
+created_at: "2026-12-07"
 
 model_config:
   model: "Qwen/Qwen2.5-0.5B-Instruct"
@@ -13,7 +13,7 @@ model_config:
   worst_case_recency: "12mo ago"
 
 system_template: |
-  Rank candidate movies [{{ first_label }}]-[{{ last_label }}] by relevance.
+  Score candidate movies [{{ first_label }}]-[{{ last_label }}] by relevance to the user's watch history and preferences.
 
 template: |
   <|im_start|>system
@@ -25,7 +25,7 @@ template: |
   {{ history_block }}
   Candidates:
   {{ candidates_block }}
-  Ranked IDs:<|im_end|>
+  <|im_end|>
   <|im_start|>assistant
 
 completion_template: "{{ ranked_labels }}<|im_end|>"

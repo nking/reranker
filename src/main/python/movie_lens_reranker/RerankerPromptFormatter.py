@@ -72,6 +72,14 @@ class RerankerPromptFormatter:
         
         self._TITLE_PATTERN = re.compile(r"^(.*),\s*(The|A|An)\s*(\(\d{4}\))$")
         
+        # Hash YAML template contents so changing prompt templates (e.g. v2.0.0 -> v2.1.0)
+        # automatically invalidates HuggingFace Arrow map caches.
+        yaml_hasher = hashlib.md5()
+        for yp in (query_yaml_path, passages_yaml_path):
+            with open(yp, "rb") as yf:
+                yaml_hasher.update(yf.read())
+        self._yaml_sig = yaml_hasher.hexdigest()[:10]
+
         self.pyo3prompt_formatter = reranker_prompt.RerankerPromptFormatter(
             movies_path=movies_path,
             movie_tiers_path=movie_tiers_path,
@@ -437,7 +445,7 @@ class RerankerPromptFormatter:
         ds_fp = getattr(dataset, "_fingerprint", "in_mem")
         tiers_tag = "with_tiers" if self.movie_tiers is not None else "no_tiers"
         fp_raw = (
-            f"{ds_fp}_s{seed}_k{self.num_candidates}_h{self.max_history}_"
+            f"{ds_fp}_y{self._yaml_sig}_s{seed}_k{self.num_candidates}_h{self.max_history}_"
             f"f{ranker_out_features}_t{training}_pp{int(preserve_positive)}_{tiers_tag}_{extra_fp_tag}"
         )
         map_fingerprint = hashlib.md5(fp_raw.encode("utf-8")).hexdigest()

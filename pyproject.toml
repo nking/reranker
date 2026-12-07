@@ -41,8 +41,9 @@ dependencies = [
     "optuna==5.0.0",
     "onnx==1.23.2",
     "onnx-ir>=1.1.0",
-    "kaleido>=1.5.1",
-    "plotly==6.1.1",
+    "kaleido==0.2.1",
+    "plotly==5.24.1",
+    #for kaggle: kaliedo==0.2.1 and plotly==6.0.1 or plotly==5.24.1
 ]
 
 [project.optional-dependencies]

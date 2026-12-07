@@ -76,16 +76,40 @@ class TestSupervisedFineTuning(unittest.TestCase):
             params_path = self.pipeline_runner.train_params_path
             self.assertTrue(os.path.exists(params_path))
 
+            for pt in train_points:
+                self.assertIn("train_llm_only_ndcg@5", pt)
+                self.assertIn("train_collab_gate", pt)
+                self.assertIn("llm_score_head_weight_norm", pt)
+
             portable_ckpt_dir = self.pipeline_runner.portable_ckpt_dir
             self.assertTrue(os.path.exists(portable_ckpt_dir))
+            self.assertTrue(
+                os.path.exists(
+                    os.path.join(portable_ckpt_dir, "ranker_projector.safetensors")
+                )
+            )
+            with open(
+                os.path.join(portable_ckpt_dir, "reranker_config.json"),
+                "r",
+                encoding="utf-8",
+            ) as f:
+                ckpt_cfg = json.load(f)
+            self.assertEqual(ckpt_cfg.get("readout_mode"), "per_candidate")
 
             if not get_kaggle():
                 fp32_onnx = os.path.join(
                     self.pipeline_runner.triton_onnx_path, "1", "model.onnx"
                 )
-                calib_prompts = [
-                    row["prompt"] for row in self.pipeline_runner.eval_dataset
-                ][:32]
+                calib_rows = [
+                    self.pipeline_runner.eval_dataset[i]
+                    for i in range(min(32, len(self.pipeline_runner.eval_dataset)))
+                ]
+                calib_prompts = [row["prompt"] for row in calib_rows]
+                calib_embs = (
+                    [row["ranker_embs"] for row in calib_rows]
+                    if self.pipeline_runner.INCLUDE_RANKER_EMBEDDINGS
+                    else None
+                )
 
                 sq_onnx = export_from_reusable_checkpoint(
                     checkpoint_dir=portable_ckpt_dir,
@@ -97,6 +121,7 @@ class TestSupervisedFineTuning(unittest.TestCase):
                     model_init_kwargs=self.pipeline_runner.model_init_kwargs,
                     quantize_mode="smoothquant_w8a8",
                     calibration_prompts=calib_prompts,
+                    calibration_embs=calib_embs,
                 )
                 awq_onnx = export_from_reusable_checkpoint(
                     checkpoint_dir=portable_ckpt_dir,
@@ -106,7 +131,6 @@ class TestSupervisedFineTuning(unittest.TestCase):
                     base_model_path=self.pipeline_runner.base_model_path,
                     model_init_kwargs=self.pipeline_runner.model_init_kwargs,
                     quantize_mode="awq_w4a16",
-                    calibration_prompts=calib_prompts,
                 )
                 self.assertTrue(os.path.exists(sq_onnx))
                 self.assertTrue(os.path.exists(awq_onnx))
@@ -187,8 +211,20 @@ class TestSupervisedFineTuning(unittest.TestCase):
             params_path = self.pipeline_runner.best_params_path
             self.assertTrue(os.path.exists(params_path))
             
+            for pt in train_points:
+                self.assertIn("train_llm_only_ndcg@5", pt)
+                self.assertIn("train_collab_gate", pt)
+                self.assertIn("llm_score_head_weight_norm", pt)
+
             portable_ckpt_dir = self.pipeline_runner.portable_best_hpo_ckpt_dir
             self.assertTrue(os.path.exists(portable_ckpt_dir))
+            with open(
+                os.path.join(portable_ckpt_dir, "reranker_config.json"),
+                "r",
+                encoding="utf-8",
+            ) as f:
+                ckpt_cfg = json.load(f)
+            self.assertEqual(ckpt_cfg.get("readout_mode"), "per_candidate")
         
     def _count_tiers_in_dataset(self, dataset) -> dict:
         counts = {"head": 0, "torso": 0, "tail": 0}
