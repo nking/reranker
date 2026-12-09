@@ -111,58 +111,7 @@ The metric used for early stopping and model selection will be composite_ndcg@k.
 
 ====================================================================================================
 
-training loss:
-    is a convex multi-task combination:
-        - L_SFT:
-          the causal language modeling completion-only loss.
-          is auto-regressive Negative Log Loss over of the token completion for the full vocabulary.
-        - L_listwise.
-          Focal-Modulated, Popularity-Stratified Plackett-Luce Listwise Loss.
-          Restricted-vocabulary Top-1 ListNet cross-entropy with Focal Loss hard-example mining
-          and Inverse Propensity Weighting (IPW)
-        - L_KD:
-          Cross-Stage Listwise Knowledge Distillation Loss.
-          Temperature-scaled Kullback-Leibler (KL) divergence from query-standardized
-          Stage-2 (ranker) teacher logits. The teacher is the candidate scores carried
-          into the model from the ranker.  The student is the logits given by the current
-          forward pass of the SFT-ing of the QWEN model.
-     L_total = (1 - alpha_LW - alpha_KD) * L_SFT + alpha_LW * L_listwise + alpha_KD * L_KD
-             = (1 - 0.5 - 0.15) * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
-             = 0.35 * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
 
-
-=========================================================
-Training output data
-   orbax best checkpoint is saved for download and is later exported to different
-      formats. we save only the trained deltas
-      (lora_adapter/ + ranker_projector.safetensors + reranker_config.json + tokenizer + a tiny 32-sample calibration file
-      for SmoothQuant/AWQ)
-      to create a self-contained ~10 MB portable checkpoint that can later be converted
-      to any ONNX quantization format locally
-   train, val, and test history metrics are saved for downloads.
-   pipeline.log is saved for downloads.
-
-==============================================
-Export model format and local serving with consideration for production:
-
-    ONNX supports quantization and works well on CPU, GPU and
-        mobile.
-        - Triton (onnxruntime_onnx C++ backend) or Rust ort gRPC
-        - ONNX Runtime Mobile (ort Rust crate or C++/Swift/Kotlin)
-      - docker compose compatible for local testing
-      - compatible w/ <...> for high quality production serving
-
-     a list of exports
-       - the portable checkpoint created by save_portable_reranker_checkpoint (~12 MB)
-         - stores lora_adapter / (r=16), ranker_projector.safetensors (88 KB),
-           reranker_config.json, tokenizer.json, calibration_inputs.npz
-       - Triton ONNX — FP32 created by quantize_mode="none" (~2GB)
-         - Unquantized OnnxExportableQwenReranker (1/model.onnx)
-       - Triton ONNX — SmoothQuant W8A8 (created with quantize_mode="smoothquant_w8a8") (~ 500MB)
-         - SmoothQuant outlier migration ($\alpha=0.5$) + INT8 dynamic quantization
-       - Triton ONNX — AWQ W4A16 (created with quantize_mode="awq_w4a16") (~ 315MB)
-         - AWQ salient-channel grid search + 4-bit group-128 quantization
-         - is the minimum VRAM and disk footprint
 
 =========================================================
 PromptFormatter
@@ -256,51 +205,197 @@ How the Stage-2 ranker embeddings are handled in the SFT & ONNX reranker:
        ▼
 [log_softmax(dim=-1)] ──> candidate_log_probs [B, 20]  (lm_head unused & omitted in ONNX)
 
-==========================================
-Efficient Training Details
-============================================
-- the pretrained LLM Backbone, Qwen2.5-0.5B-Instruct
+===========================================================================
+SFT TUNING OF QWEN2.5-0.5B-INSTRUCT FOR STAGE-3 LISTWISE RERANKING
+============================================================================
+ - the pretrained LLM Backbone, Qwen2.5-0.5B-Instruct
     is a 24 layer, 896-hidden-dim causal backbone built with Grouped Query Attention
     which reduces the KV-bandwidth and hene model size from 7B to 0.5B.
     References: Qwen Team, Qwen2.5 Technical Report (arXiv:2412.15115, 2024); Ainslie et al.,
     GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints
     (EMNLP 2023)
-- the compact prompt:
-    - the watch history is kept to max_history=10 most recent per user
-    - the candidates per user are kept to 19 hard negatives + the 1 positive
-    - the ranker embedding (representations) are included after the proompt tokenization
-    - max prompt seq length is < 1024 tokens
 - prompt formatting:
     - an efficient python wheel built from rust code is used - native Rust (PyO3).
-      the same code is used in inference, reducin train/server pre-processing skew.
-- single pass listwise candidate scoring:
-    lm_head: Scores all 20 candidates simultaneously in one prefill pass (use_cache=False)
-    at each candidate's end-of-line <|vision_pad|> token via a shared DeepSets MLP
-    (LayerNorm(896) → Linear(896, 256) → SiLU → [z_i, z_i - mean(z)] → Linear(512, 1)).
-    This avoids 20-step autoregressive decoding (as in RankGPT/LiT5),
-    avoids 20 separate pairwise cross-encoder passes (as in RankT5/MonoT5),
-    and removes Qwen's 896 × 151_936 vocabulary lm_head projection completely from the exported ONNX graph
-    (logits_to_keep=1 during training also skips allocating [B, S, 151936] logits in VRAM).
-    References: Zaheer et al., Deep Sets (NeurIPS 2017); Zhuang et al.,
-    RankT5: Fine-Tuning T5 for Text Ranking with Ranking Losses (SIGIR 2023, arXiv:2210.10634);
-    Wang, Li & Xiao, jina-reranker-v3: Last but Not Late Interaction for Listwise Document
-    Reranking (arXiv:2509.25085, 2025).
-- Fine Tuning and Weight compression:
-    - QLoRA Training + Zero-Overhead LoRA Weight Merging (merge_and_unload):
-        4-bit NormalFloat (NF4) quantized base weights with double quantization
-        and rank-16 LoRA adapters (lora_r=16, lora_alpha=32),
-        keeps training VRAM inside the 14.5 GB T4 GPUs.
-        PeftModel.merge_and_unload() algebraically folds W' = W + (alpha/r)*B*A
-        where B and A are the dimension reduced matrices learned in FT/SFT.
+      the same code is used in inference, reducing train/server pre-processing skew.
+      that is built in the ranker project in inference_src
 
-        References: Hu et al., LoRA: Low-Rank Adaptation of Large Language Models
-        (ICLR 2022, arXiv:2106.09685); Dettmers et al.,
-        QLoRA: Efficient Finetuning of Quantized LLMs (NeurIPS 2023, arXiv:2305.14314).
-    - Ranker embeddings projector:
-        a tiny 2-layer RankerEmbeddingProjector
-        (hidden_dim=256) + DeepSets collab_head,
-        and zero-centered slot_bias is pre-folded as a constant FP32 buffer (slot_bias_buf)
-        inside _PerCandidateReadoutHead at export
+- COMPACT MULTIMODAL PROMPT (v2.1.0 TEMPLATES)
+    - User history:
+        Capped at max_prompt_history = 10 most recent rated movies per user
+        (title | genres | rating/5 | relative recency).
+    - Candidate slate:
+        num_candidates = 20 per query (1 ground-truth positive + 19 Stage-2
+        MixedHard negatives), randomly shuffled across slots A-T to break
+        input-order leakage.
+    - Post-tokenization embedding injection:
+        Each prompt contains 21 "<|vision_pad|>" placeholders: slot 0 for the
+        user embedding, and slots 1..20 placed at the END of each candidate line
+        so each placeholder causally attends to the user history, user embedding,
+        and its own full title/genres. Stage-2 24-D ranker embeddings ([B, 21, 24])
+        are projected and scattered into those positions after embed_tokens via a
+        forward hook.
+    - Sequence budget:
+        Prompts stay well under MAX_SEQ_TOKEN_LENGTH = 1024 (p50 ~ 670-706 tokens,
+        0% truncation), keeping O(S^2) self-attention compute and T4 VRAM tight.
+
+- SINGLE-PASS LISTWISE PER-CANDIDATE SCORING (NO lm_head)
+    - Scores all 20 candidates simultaneously in ONE prefill pass (use_cache=False)
+      by gathering Qwen's final hidden states at the 20 end-of-line "<|vision_pad|>"
+      positions ([B, 20, 896]) and passing them through a shared permutation-
+      equivariant DeepSets readout head:
+
+          LayerNorm(896) -> Linear(896, 256) -> SiLU
+            -> concat([z_i, z_i - mean(z)]) -> Linear(512, 1)
+
+    - Subtracting the slate mean, mean(z), lets earlier candidates (A-J) compare
+      symmetrically against later candidates (K-T) despite Qwen's causal mask.
+    - Eliminates the 20-into-1 single-token bottleneck and frozen 'A'..'T' letter
+      priors, skips [B, S, 151,936] vocabulary logit allocation during training
+      (logits_to_keep=1), and drops the 896 x 151,936 lm_head completely from the
+      exported ONNX graph.
+
+      References:
+        - Zaheer et al., "Deep Sets" (NeurIPS 2017)
+        - Zhuang et al., "RankT5: Fine-Tuning T5 for Text Ranking with Ranking
+          Losses" (SIGIR 2023, arXiv:2210.10634)
+        - Wang, Li & Xiao, "jina-reranker-v3: Last but Not Late Interaction for
+          Listwise Document Reranking" (arXiv:2509.25085, 2025)
+
+- QLORA TRAINING + ZERO-OVERHEAD WEIGHT MERGING
+    - Quantizes frozen base transformer weights to 4-bit NormalFloat (NF4) with
+      double quantization and FP16 compute on Kaggle T4 GPUs (BF16 on CC >= 8.0),
+      paired with rank-16 LoRA adapters (lora_r = 16, lora_alpha = 32) across all
+      7 linear projections (q, k, v, o, gate, up, down) x 24 layers:
+        ~8.80M LoRA params + ~0.49M projector/readout params
+          = 9.29M trainable parameters (1.85% of model).
+    - Before ONNX export, PeftModel.merge_and_unload() reloads the base model in
+      FP32 and algebraically folds W' = W + (alpha / r) * B * A into the base
+      weights, leaving ZERO adapter latency or memory overhead at inference.
+
+      References:
+        - Hu et al., "LoRA: Low-Rank Adaptation of Large Language Models"
+          (ICLR 2022, arXiv:2106.09685)
+        - Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs"
+          (NeurIPS 2023, arXiv:2305.14314)
+
+- STAGE-2 EMBEDDING PROJECTOR & DECOUPLED CROSS-STAGE SCORE DISTILLATION
+    - RankerEmbeddingProjector builds 97-D user-candidate interaction features:
+          [x_i, u, x_i * u, |x_i - u|, cos(u, x_i)]
+      encodes them via fc1(97 -> 256) -> SiLU, projects them into Qwen's hidden
+      space via fc2(256 -> 896) -> LayerNorm * (scale / sqrt(896)) (matched to
+      Qwen's ~0.5 text-embedding L2 norm), and produces zero-centered collaborative
+      residual logits [B, 20] via a DeepSets collab_head over [h_i, h_i - mean(h)].
+      A zero-centered slot_bias [20] is pre-folded as a static FP32 buffer
+      (slot_bias_buf) inside _PerCandidateReadoutHead at export.
+    - Decoupled distillation:
+        Per query, Stage-2's 20 raw candidate_scores are z-scored (zero mean, unit
+        variance) and passed through a softmax at temperature tau = 1.0
+        (distill_temperature) to form a smooth 20-way teacher distribution:
+            P_S2 = softmax(z_S2 / tau)
+        The student distribution comes from collab_head's unmasked 20-way logits
+        (s_collab_raw):
+            log Q_collab = log_softmax(s_collab_raw / tau)
+        Applying the KL loss ONLY to collab_head transfers Stage-2's full 20-item
+        ranking geometry into the collaborative branch while keeping Qwen's 24
+        layers free to learn complementary semantic and watch-history signals.
+
+- CONTRASTIVE HARD-NEGATIVE SETUP, IPW, & MULTIMODAL STABILIZERS
+    - Contrastive 1-vs-19 hard-negative framing & natural-hit filtering:
+        Each query contrasts 1 positive against 19 Stage-2 MixedHard negatives
+        (a 20-way InfoNCE / Top-1 Plackett-Luce contrastive problem). Train and
+        validation splits filter out Stage-2 miss rows (s2_rank == 20, keeping
+        s2_rank <= 19 natural hits with all 20 candidates intact) so the model
+        learns fine-grained ranking on true serving slates rather than an
+        out-of-manifold outlier shortcut.
+    - Popularity-tier Inverse Propensity Weighting (IPW):
+        Per-query loss weights (head = 1.00, torso = 1.10, tail = 1.25) up-weight
+        sparser Torso and Tail positives to counteract popularity bias.
+    - Preventing modality laziness:
+        * Collab warmup & ramp: Holds collab_head muted (collab_gate = 0.0) for the
+          first 25% of steps (collab_warmup_ratio = 0.25) and ramps linearly
+          0.0 -> 1.0 over steps 25%-50% (collab_ramp_ratio = 0.25), forcing Qwen's
+          24 LoRA layers to learn text/history ranking first while collab_head
+          quietly pre-aligns via L_collab_kd.
+        * Per-query modality dropout: Randomly zeros both injected Stage-2
+          embeddings and collab_head (emb_dropout_prob tuned in 0.15-0.30; best
+          HPO = 0.30) so Qwen remains strong on text + watch history alone.
+        * Dedicated learning rates: 5x base LR on RankerEmbeddingProjector and
+          10x base LR (0 weight decay) on slot_bias.
+    - Order-invariance regularization:
+        Per-query candidate shuffling combined with an EMA-smoothed slot-balance
+        KL-to-uniform regularizer (slot_balance_alpha = 0.05, ema_beta = 0.02)
+        eliminates causal left-to-right positional bias.
+
+      References:
+        - Cao et al., "ListNet: Learning to Rank: From Pairwise Approach to
+          Listwise Approach" (ICML 2007)
+        - Wang, Tran & Feiszli, "What Makes Training Multi-Modal Classification
+          Networks Hard?" (CVPR 2020)
+
+- MULTI-TASK LISTWISE OBJECTIVE (s_combined AND L_total)
+    On every forward pass, the model produces two 20-candidate logit (score)
+    vectors and fuses them with the time-varying gate g(t) in [0, 1] (collab_gate,
+    fixed at 1.0 during eval and ONNX inference):
+
+        s_combined = s_llm + g(t) * s_collab
+
+      - s_llm [B, 20]:
+          Qwen's 24 transformer layers + per-candidate DeepSets readout head +
+          zero-centered slot_bias (sees history, titles/genres, and projected embs).
+      - s_collab [B, 20]:
+          DeepSets collab_head over the 24-D Stage-2 embeddings (zeroed on queries
+          dropped by emb_dropout_prob).
+      - s_combined [B, 20]:
+          Final fused candidate scores used for probabilities softmax(s_combined)
+          and final ranking.
+
+    How the branch scores feed into the scalar total loss L_total:
+
+      s_llm [B, 20] ------------+----------------------------------> L_llm_aux (0.30)
+                                |
+                                v (+)
+      s_collab [B, 20] -(*g(t))-+-> s_combined [B, 20] --+---------> L_listwise (0.70)
+                                                         +---------> L_slot_balance (0.05)
+
+      s_collab_raw [B, 20] (unmasked) --(KL vs. Stage-2 P_S2)------> L_collab_kd (0.15)
+
+    Total loss formula:
+
+        L_total = 0.70 * L_listwise(s_combined, y)
+                + 0.30 * L_llm_aux(s_llm, y)
+                + 0.15 * L_collab_kd(s_collab_raw, P_S2)
+                + 0.05 * L_slot_balance(s_combined)
+
+      (0.70 + 0.30 = 1.00 convex supervised ranking budget, plus 0.15 + 0.05
+       additive alignment and fairness regularizers.)
+
+      - L_listwise (weight 0.70):
+          IPW-weighted 20-way Top-1 Plackett-Luce / ListNet contrastive cross-
+          entropy on s_combined. Main supervised ranking objective teaching the
+          fused model to place the true positive movie y first.
+      - L_llm_aux (weight 0.30):
+          Direct IPW-weighted 20-way listwise cross-entropy on s_llm alone on 100%
+          of batches, preventing Qwen from going silent once g(t) reaches 1.0.
+      - L_collab_kd (weight 0.15):
+          Decoupled cross-stage KL divergence tau^2 * KL(P_S2 || Q_collab)
+          anchoring collab_head to Stage-2 scores (and keeping collab_head active
+          in DDP autograd during warmup).
+      - L_slot_balance (weight 0.05):
+          EMA-smoothed (beta = 0.02) KL divergence between marginal predicted slot
+          probabilities over s_combined and uniform 1/20, preventing slot drift.
+
+    Training evolution across one epoch:
+      1. Warmup (steps 0%-25%, g(t) = 0.0):
+           s_combined == s_llm, so 100% (0.70 + 0.30) of supervised ranking
+           gradients flow into Qwen's LoRA layers and readout head while
+           0.15 * L_collab_kd quietly pre-aligns collab_head to Stage-2.
+      2. Ramp (steps 25%-50%, g(t): 0.0 -> 1.0):
+           s_collab smoothly enters s_combined; L_listwise teaches the two branches
+           to cooperate as residuals while L_llm_aux keeps Qwen's logits strong.
+      3. Joint Training (steps 50%-100%, g(t) = 1.0):
+           s_combined = s_llm + s_collab, matching eval and ONNX serving exactly
+           (achieving branch_synergy_ndcg@5 = +0.0064 and slot fairness H = 0.9996
+           FP32 / 0.9995 AWQ on the Dec 8 run).
 
 ================================================================
 Efficient inference details
@@ -380,6 +475,40 @@ Additional size reduction techniques, these are from the Song Han MIT Lab:
       - there is a 15-30 sec increase on eval_dataset expected durign training
       - the inference latency should be 2.5 - 2 times lower
       - the inference VRAM should be ~60% lower even when keeping ranking_emb_projector and lm_head in FP16
+
+
+=========================================================
+Training output data
+   orbax best checkpoint is saved for download and is later exported to different
+      formats. we save only the trained deltas
+      (lora_adapter/ + ranker_projector.safetensors + reranker_config.json + tokenizer + a tiny 32-sample calibration file
+      for SmoothQuant/AWQ)
+      to create a self-contained ~10 MB portable checkpoint that can later be converted
+      to any ONNX quantization format locally
+   train, val, and test history metrics are saved for downloads.
+   pipeline.log is saved for downloads.
+
+==============================================
+Export model format and local serving with consideration for production:
+
+    ONNX supports quantization and works well on CPU, GPU and
+        mobile.
+        - Triton (onnxruntime_onnx C++ backend) or Rust ort gRPC
+        - ONNX Runtime Mobile (ort Rust crate or C++/Swift/Kotlin)
+      - docker compose compatible for local testing
+      - compatible w/ <...> for high quality production serving
+
+     a list of exports
+       - the portable checkpoint created by save_portable_reranker_checkpoint (~12 MB)
+         - stores lora_adapter / (r=16), ranker_projector.safetensors (88 KB),
+           reranker_config.json, tokenizer.json, calibration_inputs.npz
+       - Triton ONNX — FP32 created by quantize_mode="none" (~2GB)
+         - Unquantized OnnxExportableQwenReranker (1/model.onnx)
+       - Triton ONNX — SmoothQuant W8A8 (created with quantize_mode="smoothquant_w8a8") (~ 500MB)
+         - SmoothQuant outlier migration ($\alpha=0.5$) + INT8 dynamic quantization
+       - Triton ONNX — AWQ W4A16 (created with quantize_mode="awq_w4a16") (~ 315MB)
+         - AWQ salient-channel grid search + 4-bit group-128 quantization
+         - is the minimum VRAM and disk footprint
 
 ========================================================
 Distributed Data Processing (DDP):
