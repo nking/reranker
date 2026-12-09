@@ -201,7 +201,8 @@ def extract_history_length_from_prompt(
 
 
 def _rowwise_spearman_rho(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Vectorized per-row Spearman rank correlation between 2D arrays `a` and `b` `[N, M]`."""
+    """Vectorized per-row Spearman rank correlation between 2D arrays `a` and `b` `[N, M]`.
+    Average rank correlation across the 20 slots (1.0 = identical)"""
     n, m = a.shape
     if m <= 1:
         return np.zeros(n, dtype=np.float64)
@@ -214,7 +215,14 @@ def _rowwise_spearman_rho(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _rowwise_kendall_tau_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Exact vectorized per-row Kendall's tau-b between 2D arrays `a` and `b` `[N, M]`."""
+    """Exact vectorized per-row Kendall's tau-b between 2D arrays `a` and `b` `[N, M]`.
+    
+    Average pairwise rank agreement across all BinaryComb(20, 2) =190 movie pairs
+    where movie pairs are the ordering from prompt order of candidates then
+    ordering after shuffled and permuting results back to comparable order.
+    (1.0 = identical full ordering, 0.0 = unrelated).
+    positional bias would make the pairs very different.
+    """
     n, m = a.shape
     if m <= 1:
         return np.zeros(n, dtype=np.float64)
@@ -531,6 +539,29 @@ def compute_permutation_consistency_metrics(
     kl_vals = np.sum(p_base * (lp_base - lp_perm), axis=-1)
     log_abs = np.abs(lp_base - lp_perm)
 
+    # p10 kendal tau is 10th-percentile Kendall's tau
+    # which is how consistent the worst 10% of queries are.
+    
+    #top1 agreement is the fraction of queries where the #1 ranked movie stays identical
+    # after shuffling (1.0 = 100%).
+    
+    #top5 overlap is the average fraction of the Top-5 set retained after shuffling
+    #(`|A∩B|/K`)
+    
+    # top k jaccard: Jaccard (`|A∩B|/|A∪B|`)
+    
+    #kl divergence is diff between the prompt distr and the permuted prompt distr
+    
+    #p95_log_prob_abs_diff is the 95th percentile of the absolute change in natural
+    # log-probability across every individual (query, candidate) pair in the evaluation slice.
+    # that is, meaning 95% of all candidate slots 4_864 of 5_120 have a log-probability shift
+    # at or below this number, and only the worst 5% (256 slots) exceed it.
+    # 0.5 is normal for a Causal backbone with sharp logits.
+    ## A low mean_kl_divergence ~ 0.02 and large top5_overlap ~ 94%
+    #    alongside p95_log_prob_abs_diff = 0.5, says that the worst 5% log-prob
+    #    shifts are concentrated on low-probability bottom-ranked candidates rather
+    #    than the Top-5 recommendations
+    
     res: Dict[str, Any] = {
         "num_examples": n_preds,
         "mean_kendall_tau": round(float(np.mean(tau_b)), 5),
@@ -1106,6 +1137,10 @@ def compute_interaction_and_calibration_diagnostics(
 
             s2_ndcg_arr = np.where(s2_ranks <= top_k, 1.0 / np.log2(s2_ranks + 1.0), 0.0)
             rr_ndcg_arr = np.where(rr_ranks <= top_k, 1.0 / np.log2(rr_ranks + 1.0), 0.0)
+            s2_recall_arr = (s2_ranks <= top_k).astype(np.float64)
+            rr_recall_arr = (rr_ranks <= top_k).astype(np.float64)
+            s2_mrr_arr = np.where(s2_ranks <= top_k, 1.0 / s2_ranks.astype(np.float64), 0.0)
+            rr_mrr_arr = np.where(rr_ranks <= top_k, 1.0 / rr_ranks.astype(np.float64), 0.0)
             s2_p1_arr = (s2_ranks == 1).astype(np.float64)
             rr_p1_arr = (rr_ranks == 1).astype(np.float64)
 
@@ -1130,6 +1165,12 @@ def compute_interaction_and_calibration_diagnostics(
                         f"s2_ndcg@{top_k}": 0.0,
                         f"rr_ndcg@{top_k}": 0.0,
                         f"delta_ndcg@{top_k}": 0.0,
+                        f"s2_recall@{top_k}": 0.0,
+                        f"rr_recall@{top_k}": 0.0,
+                        f"delta_recall@{top_k}": 0.0,
+                        f"s2_mrr@{top_k}": 0.0,
+                        f"rr_mrr@{top_k}": 0.0,
+                        f"delta_mrr@{top_k}": 0.0,
                         "s2_p1": 0.0,
                         "rr_p1": 0.0,
                         "delta_p1": 0.0,
@@ -1139,6 +1180,10 @@ def compute_interaction_and_calibration_diagnostics(
                     }
                 s2_n = float(np.mean(s2_ndcg_arr[mask]))
                 rr_n = float(np.mean(rr_ndcg_arr[mask]))
+                s2_rec = float(np.mean(s2_recall_arr[mask]))
+                rr_rec = float(np.mean(rr_recall_arr[mask]))
+                s2_mrr = float(np.mean(s2_mrr_arr[mask]))
+                rr_mrr = float(np.mean(rr_mrr_arr[mask]))
                 s2_p1 = float(np.mean(s2_p1_arr[mask]))
                 rr_p1 = float(np.mean(rr_p1_arr[mask]))
                 w_rate = float(np.mean(rr_ranks[mask] < s2_ranks[mask]))
@@ -1148,6 +1193,12 @@ def compute_interaction_and_calibration_diagnostics(
                     f"s2_ndcg@{top_k}": round(s2_n, 5),
                     f"rr_ndcg@{top_k}": round(rr_n, 5),
                     f"delta_ndcg@{top_k}": round(rr_n - s2_n, 5),
+                    f"s2_recall@{top_k}": round(s2_rec, 5),
+                    f"rr_recall@{top_k}": round(rr_rec, 5),
+                    f"delta_recall@{top_k}": round(rr_rec - s2_rec, 5),
+                    f"s2_mrr@{top_k}": round(s2_mrr, 5),
+                    f"rr_mrr@{top_k}": round(rr_mrr, 5),
+                    f"delta_mrr@{top_k}": round(rr_mrr - s2_mrr, 5),
                     "s2_p1": round(s2_p1, 5),
                     "rr_p1": round(rr_p1, 5),
                     "delta_p1": round(rr_p1 - s2_p1, 5),

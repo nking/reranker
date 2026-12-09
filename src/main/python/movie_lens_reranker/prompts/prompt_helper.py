@@ -56,7 +56,7 @@ def get_project_dir() -> str:
         break
   return proj_dir
 
-def load_prompt_yamls(version: str = "2.0.0"):
+def load_prompt_yamls(version: str = "2.1.0"):
     query_cfg = None
     passages_cfg = None
     

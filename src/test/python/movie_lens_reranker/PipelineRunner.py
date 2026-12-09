@@ -3234,6 +3234,14 @@ class PipelineRunner:
         """
         End-of-trial HPO 3C Permutation Consistency check on `min(max_samples, len(eval_dataset))`
         validation rows (~10s/trial on GPU) using the best loaded PyTorch model on rank 0.
+        
+        Because Qwen2.5 is a causal (left-to-right) transformer, candidate A cannot attend
+        to candidates B..T, whereas candidate T attends to all 19 candidates before it.
+        At the end of each HPO trial, PipelineRunner takes 256 validation queries,
+        scores them once in their original order, randomly shuffles all 20 candidate
+        lines + embeddings per query, scores them again, un-shuffles the output scores
+        back to the original movie slots, and measures how invariant the reranker
+        is to candidate order.
         """
         sub_indices = self._select_stratified_subsample_indices(
             dataset=eval_dataset,

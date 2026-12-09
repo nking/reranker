@@ -82,6 +82,63 @@ VARIANT_COLORS = {
     "smoothquant_w8a8": "#DC2626", # red
 }
 
+PNG_EXPORT_WIDTH = 1320
+
+
+def _style_subplot_titles(fig: go.Figure, font_size: int = 13, yshift: int = 10) -> None:
+    """Styles only the subplot-title annotations created by `make_subplots` (never hline annotations)."""
+    for ann in fig.layout.annotations or ():
+        if ann.y == 1.0 and ann.yref == "paper":
+            ann.font = dict(size=font_size, color="#1F2937")
+            ann.yshift = yshift
+
+
+def _apply_header_layout(
+    fig: go.Figure,
+    title_text: str,
+    height: int,
+    top_margin: int,
+    bottom_margin: int = 75,
+    left_margin: int = 72,
+    right_margin: int = 44,
+    show_legend: bool = True,
+    barmode: Optional[str] = "group",
+) -> None:
+    """
+    Applies consistent container-anchored title + horizontal legend positioning so the main title,
+    legend, and subplot titles never clip at the top border or overlap each other in HTML or PNG.
+    """
+    layout_kwargs: Dict[str, Any] = dict(
+        title=dict(
+            text=f"<b>{title_text}</b>",
+            x=0.02,
+            xanchor="left",
+            y=0.965,
+            yanchor="top",
+            yref="container",
+            font=dict(size=16, color="#0F172A"),
+            pad=dict(t=0, b=0),
+        ),
+        template="plotly_white",
+        height=height,
+        margin=dict(t=top_margin, b=bottom_margin, l=left_margin, r=right_margin),
+    )
+    if barmode is not None:
+        layout_kwargs["barmode"] = barmode
+    if show_legend:
+        layout_kwargs["legend"] = dict(
+            orientation="h",
+            x=0.02,
+            xanchor="left",
+            y=0.895,
+            yanchor="top",
+            yref="container",
+            font=dict(size=12, color="#1F2937"),
+            bgcolor="rgba(255,255,255,0.85)",
+            tracegroupgap=8,
+        )
+    fig.update_layout(**layout_kwargs)
+
 
 def _load_json(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
@@ -153,7 +210,6 @@ def build_ranking_and_lift_fig(
         f"Tail NDCG@{top_k}",
     ]
 
-    # Prefer full-split Stage-2 baseline (from fp32 or awq_w4a16)
     stage2_base = None
     for ref_var in ("fp32", "awq_w4a16", "smoothquant_w8a8"):
         if ref_var in diagnostics and "stage2_baseline" in diagnostics[ref_var]:
@@ -173,6 +229,7 @@ def build_ranking_and_lift_fig(
                 text=[f"{v:.3f}" if v is not None else "" for v in y_s2],
                 textposition="outside",
                 textfont=dict(size=10),
+                cliponaxis=False,
             )
         )
 
@@ -206,19 +263,19 @@ def build_ranking_and_lift_fig(
                 text=[f"{val:.3f}" if val is not None else "" for val in y_vals],
                 textposition="outside",
                 textfont=dict(size=10),
+                cliponaxis=False,
                 hovertext=hover_texts,
                 hoverinfo="text",
             )
         )
 
-    fig.update_layout(
-        title="1. Test Split Ranking Quality vs. Stage-2 Baseline (All Variants)",
-        barmode="group",
-        yaxis=dict(title="Score", range=[0.0, 1.08]),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0.0),
-        template="plotly_white",
-        height=460,
-        margin=dict(t=90, b=50),
+    fig.update_yaxes(title_text="Score", range=[0.0, 1.05])
+    _apply_header_layout(
+        fig,
+        title_text="1. Test Split Ranking Quality vs. Stage-2 Baseline (Full Test Split, All Variants)",
+        height=520,
+        top_margin=118,
+        bottom_margin=65,
     )
     return fig
 
@@ -248,7 +305,7 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
     )
     cal_key = "calibration_natural_top_m_minus_1" if use_natural else "calibration"
     scope_tag = (
-        "Natural Top-19 Only (Excl. Injected Misses)"
+        "Natural Top-19 Only, Excl. Injected Misses"
         if use_natural
         else "Full Test Split"
     )
@@ -257,11 +314,12 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
         rows=1,
         cols=2,
         subplot_titles=(
-            f"ECE (10-Bin): Raw vs. Post-Temperature Scaling [{scope_tag}]",
-            f"Top-1 Accuracy vs. Mean Top-1 Confidence & NLL [{scope_tag}]",
+            "ECE (10-Bin): Raw vs. Post-Temperature Scaling",
+            "Top-1 Accuracy vs. Mean Top-1 Confidence",
         ),
-        horizontal_spacing=0.14,
+        horizontal_spacing=0.12,
     )
+    _style_subplot_titles(fig, font_size=13, yshift=10)
 
     if not variants:
         return fig
@@ -296,6 +354,7 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#EF4444",
             text=[f"{v:.4f}" for v in raw_ece],
             textposition="outside",
+            cliponaxis=False,
             hovertext=[
                 f"<b>{VARIANT_LABELS[v]}</b><br>Raw ECE: {e:.4f}{fh}"
                 for v, e, fh in zip(variants, raw_ece, full_hover)
@@ -313,6 +372,7 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#10B981",
             text=[f"{v:.4f}" for v in post_ece],
             textposition="outside",
+            cliponaxis=False,
             hovertext=[
                 f"<b>{VARIANT_LABELS[v]}</b><br>Post-T* ECE: {e:.4f}{fh}"
                 for v, e, fh in zip(variants, post_ece, full_hover)
@@ -331,6 +391,7 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#2563EB",
             text=[f"{v:.3f}" for v in acc],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
@@ -343,6 +404,7 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#93C5FD",
             text=[f"{v:.3f}" for v in conf],
             textposition="outside",
+            cliponaxis=False,
             customdata=list(zip(raw_nll, post_nll)),
             hovertemplate=(
                 "Confidence: %{y:.4f}<br>"
@@ -356,16 +418,15 @@ def build_calibration_fig(diagnostics: Dict[str, Any]) -> go.Figure:
 
     max_ece = max(max(raw_ece, default=0.05), max(post_ece, default=0.05), 0.01)
     fig.update_yaxes(
-        title_text="ECE (lower is better)", range=[0, max_ece * 1.28], row=1, col=1
+        title_text="ECE (lower is better)", range=[0, max_ece * 1.25], row=1, col=1
     )
     fig.update_yaxes(title_text="Probability / Accuracy", range=[0, 1.0], row=1, col=2)
-    fig.update_layout(
-        title=f"2. Calibration & Post-Hoc Temperature Scaling Diagnostics (3B — {scope_tag})",
-        barmode="group",
-        template="plotly_white",
-        height=430,
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=50),
+    _apply_header_layout(
+        fig,
+        title_text=f"2. Calibration & Post-Hoc Temperature Scaling (3B — {scope_tag})",
+        height=540,
+        top_margin=152,
+        bottom_margin=72,
     )
     return fig
 
@@ -424,6 +485,7 @@ def build_embedding_ablation_fig(
                 marker_color=["#2563EB", "#F59E0B", "#DC2626"],
                 text=[f"{v:.4f}" for v in primary_vals],
                 textposition="outside",
+                cliponaxis=False,
             )
         )
     fig.add_trace(
@@ -438,6 +500,7 @@ def build_embedding_ablation_fig(
             ),
             text=[f"{v:.4f}" for v in ndcg_vals],
             textposition="outside",
+            cliponaxis=False,
         )
     )
     fig.add_hline(
@@ -446,18 +509,22 @@ def build_embedding_ablation_fig(
         line_color="#111827",
         annotation_text="Random Baseline (0.1474)",
         annotation_position="top right",
+        annotation_bgcolor="rgba(255,255,255,0.85)",
     )
-    fig.update_layout(
-        title=(
-            f"3. Counterfactual Ranker Embedding Ablation (3A, n={ablation['num_examples']}, "
-            f"variant={source_variant})"
+    max_bar = max(
+        max(ndcg_vals, default=0.5),
+        max(primary_vals, default=0.5) if primary_key is not None else 0.5,
+    )
+    fig.update_yaxes(title_text="Score", range=[0.0, max(0.65, min(1.08, max_bar * 1.25))])
+    _apply_header_layout(
+        fig,
+        title_text=(
+            f"3. Counterfactual Ranker Embedding Ablation "
+            f"(3A, n={ablation['num_examples']}, variant={source_variant})"
         ),
-        barmode="group",
-        yaxis=dict(title="Score", range=[0.0, 1.05]),
-        template="plotly_white",
-        height=420,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0.0),
-        margin=dict(t=85, b=60),
+        height=500,
+        top_margin=118,
+        bottom_margin=82,
     )
     return fig
 
@@ -473,13 +540,14 @@ def build_slot_bias_fig(diagnostics: Dict[str, Any]) -> go.Figure:
     fig = make_subplots(
         rows=1,
         cols=2,
-        column_widths=[0.68, 0.32],
+        column_widths=[0.66, 0.34],
         subplot_titles=(
             "Predicted Top-1 Rate by Candidate Slot (A–T vs. 5% Uniform)",
-            "Causal Recency Check: First-Half (A–J) vs. Second-Half (K–T) Acc",
+            "Causal Recency Check:<br>First-Half (A–J) vs. Second-Half (K–T) Acc",
         ),
         horizontal_spacing=0.10,
     )
+    _style_subplot_titles(fig, font_size=13, yshift=10)
 
     if not variants:
         return fig
@@ -511,6 +579,7 @@ def build_slot_bias_fig(diagnostics: Dict[str, Any]) -> go.Figure:
         line_color="#374151",
         annotation_text=f"Uniform ({uniform_rate:.1%})",
         annotation_position="top left",
+        annotation_bgcolor="rgba(255,255,255,0.85)",
         row=1,
         col=1,
     )
@@ -527,6 +596,7 @@ def build_slot_bias_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#6366F1",
             text=[f"{a:.3f}" for a in fh_acc],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
@@ -539,20 +609,26 @@ def build_slot_bias_fig(diagnostics: Dict[str, Any]) -> go.Figure:
             marker_color="#0EA5E9",
             text=[f"{a:.3f}" for a in sh_acc],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
     )
 
+    max_half = max(max(fh_acc, default=0.5), max(sh_acc, default=0.5))
     fig.update_yaxes(title_text="Prediction Rate", tickformat=".0%", row=1, col=1)
-    fig.update_yaxes(title_text="Top-1 Accuracy", range=[0, 0.95], row=1, col=2)
-    fig.update_layout(
-        title="4. Causal-Mask Positional & Slot Bias Diagnostics (3B)",
-        barmode="group",
-        template="plotly_white",
-        height=440,
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=50),
+    fig.update_yaxes(
+        title_text="Top-1 Accuracy",
+        range=[0, max(0.5, min(1.0, max_half * 1.35))],
+        row=1,
+        col=2,
+    )
+    _apply_header_layout(
+        fig,
+        title_text="4. Causal-Mask Positional & Slot Bias Diagnostics (3B)",
+        height=560,
+        top_margin=170,
+        bottom_margin=65,
     )
     return fig
 
@@ -581,7 +657,7 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
         if fc:
             d_ndcg = fc.get(f"delta_ndcg@{top_k}_on_flipped", 0.0)
             labels.append(
-                f"{k}<br>[{c['status']}, n={c['num_shared_examples']:,}, flip ΔNDCG={d_ndcg:+.4f}]"
+                f"{k}<br>[{c['status']}, n={c['num_shared_examples']:,}]<br>flip ΔNDCG={d_ndcg:+.4f}"
             )
             flip_hovers.append(
                 f"<br>Flipped: {fc['n_flipped']}/{fc['n_valid']} ({fc['flip_rate']:.2%})"
@@ -611,8 +687,9 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             "Ranking Agreement vs. FP32 Reference",
             "Log-Prob Drift & KL Divergence (Lower Is Better)",
         ),
-        horizontal_spacing=0.14,
+        horizontal_spacing=0.12,
     )
+    _style_subplot_titles(fig, font_size=13, yshift=10)
 
     fig.add_trace(
         go.Bar(
@@ -622,6 +699,7 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             marker_color="#2563EB",
             text=[f"{v:.1%}" for v in top1_agree],
             textposition="outside",
+            cliponaxis=False,
             hovertext=[
                 f"<b>{k}</b><br>Top-1 Agreement: {v:.2%}{fh}"
                 for k, v, fh in zip(ordered_keys, top1_agree, flip_hovers)
@@ -639,6 +717,7 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             marker_color="#10B981",
             text=[f"{v:.1%}" for v in topk_overlap],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=1,
@@ -652,6 +731,7 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             marker_color="#8B5CF6",
             text=[f"{v:.4f}" for v in mean_kl],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
@@ -664,6 +744,7 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             marker_color="#F59E0B",
             text=[f"{v:.4f}" for v in mean_log_diff],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
@@ -676,20 +757,27 @@ def build_parity_fig(parity: Dict[str, Any], top_k: int = 5) -> Optional[go.Figu
             marker_color="#DC2626",
             text=[f"{v:.3f}" for v in p95_log_diff],
             textposition="outside",
+            cliponaxis=False,
         ),
         row=1,
         col=2,
     )
 
-    fig.update_yaxes(title_text="Agreement Rate", range=[0, 1.15], tickformat=".0%", row=1, col=1)
-    fig.update_yaxes(title_text="Divergence / Abs Diff", row=1, col=2)
-    fig.update_layout(
-        title="5. Export & Quantization Parity Drift (test_parity_comparison.json)",
-        barmode="group",
-        template="plotly_white",
-        height=440,
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=60),
+    max_drift = max(
+        max(mean_kl, default=0.1),
+        max(mean_log_diff, default=0.1),
+        max(p95_log_diff, default=0.1),
+        0.05,
+    )
+    fig.update_xaxes(tickangle=0)
+    fig.update_yaxes(title_text="Agreement Rate", range=[0, 1.16], tickformat=".0%", row=1, col=1)
+    fig.update_yaxes(title_text="Divergence / Abs Diff", range=[0, max_drift * 1.24], row=1, col=2)
+    _apply_header_layout(
+        fig,
+        title_text="5. Export & Quantization Parity Drift (test_parity_comparison.json)",
+        height=560,
+        top_margin=152,
+        bottom_margin=95,
     )
     return fig
 
@@ -720,13 +808,13 @@ def build_permutation_and_reordering_fig(
         return None
 
     perm_sub = (
-        f"3C Permutation Consistency ({VARIANT_LABELS.get(perm_var, perm_var)}, "
-        f"n={perm_diag['num_examples']}, KL={perm_diag['mean_kl_divergence']:.4f})"
+        f"3C Permutation Consistency ({VARIANT_LABELS.get(perm_var, perm_var)})<br>"
+        f"n={perm_diag['num_examples']}, Mean KL={perm_diag['mean_kl_divergence']:.4f}"
         if perm_diag
         else "3C Permutation Consistency (N/A)"
     )
 
-    ci_tag = ""
+    reord_sub = "Query Reordering vs. Stage-2 (Natural Top-19)"
     if reord_variants:
         ref_v = reord_variants[0]
         boot_nat = (
@@ -736,20 +824,19 @@ def build_permutation_and_reordering_fig(
             .get(f"delta_ndcg@{top_k}")
         )
         if boot_nat:
-            ci_tag = (
-                f" | {VARIANT_LABELS[ref_v]} ΔNDCG@{top_k}={boot_nat['mean_delta']:+.4f} "
+            reord_sub = (
+                f"Query Reordering vs. Stage-2 (Natural Top-19)<br>"
+                f"{VARIANT_LABELS[ref_v]} ΔNDCG@{top_k}={boot_nat['mean_delta']:+.4f}, "
                 f"95% CI [{boot_nat['ci95_lo']:+.4f}, {boot_nat['ci95_hi']:+.4f}]"
             )
 
     fig = make_subplots(
         rows=1,
         cols=2,
-        subplot_titles=(
-            perm_sub,
-            f"Query Reordering vs. Stage-2 (Natural Top-19){ci_tag}",
-        ),
+        subplot_titles=(perm_sub, reord_sub),
         horizontal_spacing=0.12,
     )
+    _style_subplot_titles(fig, font_size=13, yshift=10)
 
     if perm_diag is not None:
         p_metrics = [
@@ -767,6 +854,7 @@ def build_permutation_and_reordering_fig(
                 marker_color=[m[2] for m in p_metrics],
                 text=[f"{m[1]:.3f}" for m in p_metrics],
                 textposition="outside",
+                cliponaxis=False,
                 showlegend=False,
             ),
             row=1,
@@ -793,6 +881,8 @@ def build_permutation_and_reordering_fig(
                     marker_color=VARIANT_COLORS[v],
                     text=[f"{val:.3f}" for val in vals],
                     textposition="outside",
+                    textfont=dict(size=10),
+                    cliponaxis=False,
                 ),
                 row=1,
                 col=2,
@@ -800,13 +890,12 @@ def build_permutation_and_reordering_fig(
 
     fig.update_yaxes(title_text="Consistency (1.0 = Invariant)", range=[0, 1.15], row=1, col=1)
     fig.update_yaxes(title_text="Rate / Correlation", range=[0, 1.15], row=1, col=2)
-    fig.update_layout(
-        title="6. Order Invariance (3C) & Query-Level Reordering Dynamics vs. Stage-2",
-        barmode="group",
-        template="plotly_white",
-        height=440,
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=55),
+    _apply_header_layout(
+        fig,
+        title_text="6. Order Invariance (3C) & Query-Level Reordering Dynamics vs. Stage-2",
+        height=565,
+        top_margin=172,
+        bottom_margin=70,
     )
     return fig
 
@@ -841,13 +930,16 @@ def build_history_and_diversity_fig(
         ),
         horizontal_spacing=0.12,
     )
+    _style_subplot_titles(fig, font_size=13, yshift=10)
 
+    max_hist_val = 0.5
     if hist_variants:
         ref_h = diagnostics[hist_variants[0]]["history_length_breakdown"]
         buckets = [b for b, s in ref_h.items() if s.get("n", 0) > 0]
         bucket_labels = [f"{b}<br>(n={ref_h[b]['n']:,})" for b in buckets]
 
         s2_vals = [ref_h[b].get(f"s2_ndcg@{top_k}", 0.0) for b in buckets]
+        max_hist_val = max(max_hist_val, max(s2_vals, default=0.0))
         fig.add_trace(
             go.Bar(
                 name=VARIANT_LABELS["stage2_baseline"],
@@ -856,6 +948,7 @@ def build_history_and_diversity_fig(
                 marker_color=VARIANT_COLORS["stage2_baseline"],
                 text=[f"{val:.3f}" for val in s2_vals],
                 textposition="outside",
+                cliponaxis=False,
             ),
             row=1,
             col=1,
@@ -864,6 +957,7 @@ def build_history_and_diversity_fig(
             hb = diagnostics[v]["history_length_breakdown"]
             rr_vals = [hb.get(b, {}).get(f"rr_ndcg@{top_k}", 0.0) for b in buckets]
             deltas = [hb.get(b, {}).get(f"delta_ndcg@{top_k}", 0.0) for b in buckets]
+            max_hist_val = max(max_hist_val, max(rr_vals, default=0.0))
             fig.add_trace(
                 go.Bar(
                     name=VARIANT_LABELS[v],
@@ -872,6 +966,7 @@ def build_history_and_diversity_fig(
                     marker_color=VARIANT_COLORS[v],
                     text=[f"{val:.3f}<br>({d:+.3f})" for val, d in zip(rr_vals, deltas)],
                     textposition="outside",
+                    cliponaxis=False,
                 ),
                 row=1,
                 col=1,
@@ -899,6 +994,8 @@ def build_history_and_diversity_fig(
                         marker_color=VARIANT_COLORS["stage2_baseline"],
                         text=[f"{val:.3f}" for val in s2_d],
                         textposition="outside",
+                        textfont=dict(size=10),
+                        cliponaxis=False,
                         showlegend=not bool(hist_variants),
                     ),
                     row=1,
@@ -921,6 +1018,8 @@ def build_history_and_diversity_fig(
                         marker_color=VARIANT_COLORS[v],
                         text=[f"{val:.3f}" for val in rr_d],
                         textposition="outside",
+                        textfont=dict(size=10),
+                        cliponaxis=False,
                         hovertext=[
                             f"<b>{VARIANT_LABELS[v]}</b><br>{lbl}: {val:.4f}{nov_note}"
                             for lbl, val in zip(d_labels, rr_d)
@@ -932,15 +1031,19 @@ def build_history_and_diversity_fig(
                     col=2,
                 )
 
-    fig.update_yaxes(title_text=f"NDCG@{top_k}", range=[0, 0.75], row=1, col=1)
-    fig.update_yaxes(title_text="Metric Value", range=[0, 1.12], row=1, col=2)
-    fig.update_layout(
-        title="7. Watch-History Stratification & Catalog / Slate Diversity Guardrails",
-        barmode="group",
-        template="plotly_white",
-        height=440,
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0.0),
-        margin=dict(t=105, b=55),
+    fig.update_yaxes(
+        title_text=f"NDCG@{top_k}",
+        range=[0, min(1.08, max(0.75, max_hist_val * 1.28))],
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(title_text="Metric Value", range=[0, 1.14], row=1, col=2)
+    _apply_header_layout(
+        fig,
+        title_text="7. Watch-History Stratification & Catalog / Slate Diversity Guardrails",
+        height=545,
+        top_margin=152,
+        bottom_margin=72,
     )
     return fig
 
@@ -1019,5 +1122,6 @@ if __name__ == "__main__":
         args.export_png_dir.mkdir(parents=True, exist_ok=True)
         for name, fig in valid_figs:
             png_path = args.export_png_dir / f"{name}.png"
-            fig.write_image(str(png_path), width=1280, height=520, scale=2)
-            print(f"[Plotter] Exported PNG -> {png_path}")
+            export_h = int(fig.layout.height or 550)
+            fig.write_image(str(png_path), width=PNG_EXPORT_WIDTH, height=export_h, scale=2)
+            print(f"[Plotter] Exported PNG -> {png_path} ({PNG_EXPORT_WIDTH}x{export_h})")
