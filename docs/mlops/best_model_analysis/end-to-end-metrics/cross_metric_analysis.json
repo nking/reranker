@@ -1,0 +1,19 @@
+{
+  "analysis_type": "Stage1Stage2Stage3",
+  "cross_metric_conclusions": [
+    "FUNNEL RETENTION: Shrinking the Stage-1 candidate pool from 100 to 20 retains 29.1% of the recall (Recall drops from 10.75% to 3.12%).",
+    "STAGE-2 SURFACING SPEED LIFT: Ranker improved MRR@20 by 97.4% (0.0478 -> 0.0943).",
+    "STAGE-2 RANKER LIFT: Ranker improved NDCG@20 by 94.5% over pure retrieval (0.0234 -> 0.0456).",
+    "STAGE-2 SUCCESSFUL FILTERING: Ranker filtered out 75.2% of Retriever's items, delivering +94.5% NDCG lift.",
+    "RANKER DIAGNOSIS (ORGANIC BIAS): High popularity bias (Gini: 0.84), not driven by geometric hubness (r=0.03).",
+    "STAGE-3 RERANKER LIFT: Qwen2.5 improved NDCG@5 by +59.8% (0.0414 -> 0.0662) and MRR@5 by +59.9% (0.0895 -> 0.1431) over Stage-2.",
+    "STAGE-3 EFFECTIVE RE-ORDERING: Reranker replaced 46.2% of Stage-2 Top-5 items and produced +59.8% NDCG lift.",
+    "STAGE-3 QUERY-LEVEL NET WIN RATE (Reranked-Only Cohort): +7.2% vs Stage-2@5.",
+    "STAGE-3 ITEM COLD-START LIFT (@5): Reranker shifted cold-start movie NDCG@5 by +70.9% (0.0331 -> 0.0566) using semantic title/genre context.",
+    "MODERATE ITEM COLD-START DROP (RETRIEVER): OOV=0 phantom items retain 81.0% of warm Recall@100 (8.71% vs 10.75%).",
+    "ITEM COLD-START RANKER LIFT: Stage-2 Ranker improves cold-start movie NDCG@20 by 85.4% over pure retrieval.",
+    "STRONG DEMOGRAPHIC COLD-START (USER RETRIEVER): OOV=0 user demographics retain 83.5% of warm Recall@100 (8.97% vs 10.75%, 3.5x random).",
+    "ZERO-HISTORY GRAPH RANKER LIFT: Stage-2 Ranker improves empty-history cold-start user NDCG@20 by 64.9% over ANN.",
+    "COLD-START BOTTLENECK (ITEM SIDE): Ranker NDCG@20 retention is lower for Cold-Start Movies (74.6%) than Users (93.5%)."
+  ]
+}

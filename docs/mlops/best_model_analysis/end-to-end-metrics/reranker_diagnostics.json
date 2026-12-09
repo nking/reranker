@@ -1,0 +1,28 @@
+{
+  "automated_conclusions": [
+    "STAGE-3 SERVING TELEMETRY (smoothquant_w8a8, k=5): Evaluated 250 users (250 reranked, 0 cold-start Stage-2 fallbacks = 0.0%) in 1525.8s (6103.1 ms/query).",
+    "POSITIVE RERANKER LIFT (Reranked-Only Cohort): Qwen2.5 improved NDCG@5 by +0.0248 and MRR@5 by +0.0536 over Stage-2 (Win=12.4%, Loss=5.2%, NetWin=+7.2%)."
+  ],
+  "metrics": {
+    "all_loss_rate_vs_s2": 0.052,
+    "all_mrr_delta_at_5": 0.0536,
+    "all_ndcg_delta_at_5": 0.02476203854825462,
+    "all_net_win_rate_vs_s2": 0.07200000000000001,
+    "all_rr_ndcg_at_5": 0.0661714085156014,
+    "all_s2_ndcg_at_5": 0.04140936996734677,
+    "all_win_rate_vs_s2": 0.124,
+    "cold_start_fallback_rate": 0.0,
+    "ms_per_query": 6103.08838322,
+    "n_users_cold_start_fallback": 0.0,
+    "n_users_evaluated": 250.0,
+    "n_users_reranked": 250.0,
+    "reranked_only_loss_rate_vs_s2": 0.052,
+    "reranked_only_mrr_delta_at_5": 0.0536,
+    "reranked_only_ndcg_delta_at_5": 0.02476203854825462,
+    "reranked_only_net_win_rate_vs_s2": 0.07200000000000001,
+    "reranked_only_rr_ndcg_at_5": 0.0661714085156014,
+    "reranked_only_s2_ndcg_at_5": 0.04140936996734677,
+    "reranked_only_win_rate_vs_s2": 0.124
+  },
+  "quantize_mode": "smoothquant_w8a8"
+}

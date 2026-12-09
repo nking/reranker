@@ -7,169 +7,223 @@ classes and scripts:
         - offers methods to get movies data and format it
     - ListwiseSFTrainer:
         - inherits from SFTrainer and adds custom methods and metrics for listwise contrastive
-          learing
+          learning and embedding projector hook
     - export
         - offers methods to persist the model to formats such as ONNX and possible safetensors
     - RerankerPromptFormatter
-
-    ... in progress
-
-================================================================================
-TIME NEEDED
-================================================================================
-On GPU (USE_CUDA=True):
-  - All 24 layers load (~494M total parameters, ~380 MB in 4-bit NF4).
-  - LoRA (r=16 across 24 layers) + RankerEmbeddingProjector yields
-    2,185,088 trainable parameters (0.44%).
-  - Max prompt size is ~2,048 chars (~650 tokens max, L = 500 tokens average).
-
-Per-Sequence Compute (L = 500 tokens):
-  - Forward pass (24 layers + 896 x 151,936 lm_head):
-      ~ 2 x 494M x 500 = ~0.50 TFLOPs / sequence
-  - Backward pass (activations + 4-bit NF4 dequantization + FP32 lm_head CE):
-      ~ 1.25 TFLOPs / sequence
-  - Total Forward + Backward:
-      ~ 1.75 TFLOPs / sequence
-
-Sustained Throughput on 1x Kaggle Tesla T4 (16 GB VRAM, L ~ 500):
-  - Training:   ~25-28 examples / sec
-  - Evaluation: ~50-55 examples / sec
-
-Full Dataset (460,000 train examples, 52,000 val examples):
-   NOTE: see details for the 25 examples/sec below
-  - 1 train epoch (1x T4): 460,000 / 25 ex/sec = 18,400 sec = 5.11 hours
-  - 1 val pass (1x T4):     52,000 / 50 ex/sec =  1,040 sec = 0.29 hours (17.3 min)
-  - With a 12-hour Kaggle session limit, full-dataset runs can fit at most
-    1-2 epochs (or ~2 trials on 1x T4, ~3-4 trials on 2x T4 DDP).
-
-Subsampled HPO Dataset (20,000 train examples, 2,000 val examples):
-  - Effective batch size: train_batch_size (16) x grad_accum (2) = 32 (1x T4)
-                          or 16 x 2 x 2 GPUs = 64 (2x T4 DDP)
-  - Optimizer steps per epoch: 20,000 / 32 = 625 steps (1x T4)
-                               20,000 / 64 = 313 steps (2x T4 DDP)
-  - 1 train epoch (1x T4): 20,000 / 25 ex/sec = 800 sec = 13.33 min
-  - 4 train epochs (1x T4): 4 x 13.33 min = 53.33 min (2,500 optimizer steps)
-  - 1 val pass (2,000 examples): 2,000 / 50 ex/sec = 40 sec
-    * 4 evals/epoch x 4 epochs (16 evals): 16 x 40 sec = 640 sec = 10.67 min
-    * (Or 1 train-subset eval + 1 val eval per epoch = 8 x 40 sec = 5.33 min)
-  - Total per 4-epoch HPO trial:
-    * 1x T4 GPU: ~65 min (~1 hr 05 min) -> 4-6 trials in ~4.5-6.5 hours
-    * 2x T4 GPU (DDP): ~35-45 min       -> 6-8 trials in ~4-5 hours
+        - wrapper to use a rust native py03 prompt formatter
 
 ================================================================================
-Sustained Throughput Estimate:
-    - Kaggle T4 FP32 Cores : 8.1 TFLOPs/s is 8_100 GFLOPs/s
-    - Kaggle T4 Theoretical Peak: A Tesla T4 has 65 TFLOPs/s of FP16 Tensor Core compute.
-       - this is used because QLoRA runs w/ fp16=True which puts the matrix multiplications on
-         the T4s FP16 tensor cores.
-    - effective QLoRA Model FLOPs Utilization (MFU) is about 30-40% on Turing T4
-       - de-quantizing the 4-bit NF4 weights on the forward/backward passes introduces
-         memory bound instruction stalls,
-       - varialbe sequence padding from packing=False pads pompts to max lengths which increases
-          use of memory and compute without being gradient work.
-       - small batch size satuation because B=16 and L=500 yieds 8_000 tokens per micro-batch
-         and that does not fully saturate the execution units on the GPU.
-       - executing the 896 x 151_936 vocabulary lm_head projection + cross_entropy in FP32,
-         running gradient checkpointing
+TIME NEEDED (Observed on Kaggle GPU T4 x2 DDP, 2 x 14.56 GB VRAM)
+================================================================================
+Model & Sequence Profile (USE_CUDA=True, Option-A Per-Candidate Readout):
+- Base model: Qwen/Qwen2.5-0.5B-Instruct (24 layers, ~494.0M total params:
+    ~357.9M transformer block params + 136.1M tied embed_tokens/lm_head;
+    ~380 MB in 4-bit NF4 during QLoRA training).
+- Trainable parameters: 9,287,829 total (1.85% of full model):
+    - LoRA (r=16, alpha=32 across all 7 linear modules x 24 layers): 8,798,208
+    - RankerEmbeddingProjector (interaction MLP + collab_head +
+      per-candidate DeepSets readout head + slot_bias):                489,621
+- Prompt length (20 candidates + up to 10 history items, v2.1.0 YAMLs):
+    p50 ~ 670-706 tokens, p95 ~ 720-730 tokens, max < 840 tokens
+    (0.0% truncation at MAX_SEQ_TOKEN_LENGTH = 1024).
 
-   estimated TFLOPs/s = peak FP16 Tensor Core TFLOPs/s X MFU
-        = 65 TFLOPs/s * (0.3 to 0.35)
-        = ~ 20 - 23 TFLOPs/s
+Per-Sequence Compute (L = 700 tokens, Option A + gradient checkpointing):
+- Forward pass (24 layers, ~357.9M non-embed params + attention;
+    full-sequence lm_head matmul skipped via logits_to_keep=1):
+      ~ 0.54 TFLOPs / sequence
+- Backward pass (with gradient checkpointing recomputation + 4-bit NF4 dequant):
+      ~ 1.63 TFLOPs / sequence
+- Total Forward + Backward:
+      ~ 2.17 TFLOPs / sequence
 
-   FLOPs per sequence ~ (2 fwd + 4 backward) x (Total Trainable + Non-Trainable Active Parameters) x L
+Measured Sustained Throughput on Kaggle 2x Tesla T4 (DDP / Dual-GPU ONNX):
+- QLoRA Training (2x T4 DDP, grad_ckpt=True, batch=4/GPU, grad_accum=8,
+    eff_batch=64):                          ~6.5 - 7.0 examples / sec (~9.5 s/step)
+- PyTorch Evaluation (2x T4 DDP, batch=4/GPU):  ~26.5 examples / sec
+- ONNX Test Inference (2x T4 parallel, batch=4/GPU):
+    - FP32 ONNX (1,887 MB):                  ~8.9 examples / sec (112.7 ms / query)
+    - AWQ W4A16 ONNX (501 MB):              ~26.2 examples / sec ( 38.1 ms / query)
+- ONNX Test Inference (CPU, batch=8):
+    - SmoothQuant W8A8 ONNX:                 ~0.41 examples / sec (2,455 ms / query)
 
-       model has ~ 494 M params
-       vocab V = 151_936 and lm_head, logit and activations scale with V
-       L ~ 500
+Current HPO + Test Pipeline (Kaggle 2x T4 DDP — ~8.0 Hours Total):
+1. HPO Phase (2 Optuna Trials, ~5.5 Hours Total / ~2.75 Hours per Trial):
+   - Dataset per trial: 59,259 natural-hit train rows (1 epoch),
+                        4,096 natural-hit val rows
+   - Effective batch size: 4/GPU x 2 GPUs x 8 grad_accum = 64 -> 926 steps/trial
+   - Train loop (926 steps @ ~9.5 s/step):          ~146 min (~2.43 hr) / trial
+   - Periodic evals (8 passes x 4,096 @ 26.5 ex/s):  ~21 min (~2.6 min/pass) / trial
+   - End-of-trial 3C permutation check (n=256) +
+     portable checkpoint save:                        ~1 min / trial
+   - Total per HPO trial:                           ~165-168 min (~2.75 hr)
+   - 2 HPO trials:                                  ~5.5 hours
 
-    FLOPs per sequence ~ 6 * 500 M * 500
-        = 1.5 E12 FLOPs
-        = 1.5 TFLOPs
+2. Test & Export Phase (Fresh Subprocess, ~2.5 Hours Total):
+   - CPU LoRA merge + 3 ONNX exports (FP32, SmoothQuant W8A8, AWQ W4A16):  ~3-4 min
+   - FP32 ONNX test eval (48,285 rows @ 112.7 ms/q, 2x T4):               ~91 min (1.51 hr)
+   - AWQ W4A16 ONNX test eval (48,285 rows @ 38.1 ms/q, 2x T4):           ~31 min (0.51 hr)
+   - SmoothQuant W8A8 ONNX test eval (500 rows @ 2,455 ms/q, CPU):        ~20.5 min (0.34 hr)
+   - 3A embedding ablation + 3C permutation consistency + 3B diagnostics
+     + cross-variant parity comparison:                                    ~3-4 min
+   - Total Test & Export Phase:                                           ~2.5 hours
 
-   21.5 TFLOPs/s / 1.5 TFLOPs
-    = 14.3 examples/sec
+3. End-to-End Runtime Budgets (Kaggle 12-Hour Session Limit):
+   - 2-trial HPO + full 3-variant Test Phase (run_pipeline):       ~8.0 hours
+   - 1 fixed-HP Train + full 3-variant Test Phase (run_train_and_test): ~5.25 hours
+   - 1 fixed-HP Train + AWQ-only Test Phase (skipping FP32/W8A8 eval):  ~3.5 hours
+   - Full unfiltered/natural train split (~315k-460k rows x 1 epoch
+     on 2x T4 DDP @ ~6.8 ex/s):                                    ~13-19 hours
+     (exceeds Kaggle's 12-hour single-session cap without checkpoint resumption)
 
-   Gemini estimates that factoring in a batch size of 16 running on mixed-precision FP16 Tensor Cores,
-   the effective throughput scales up to ~25–28 examples/sec for the entire batch combined.
+================================================================================
+
+================================================================================
+SUSTAINED THROUGHPUT ESTIMATE & OBSERVED KAGGLE T4x2 PERFORMANCE
+================================================================================
+Hardware Peaks (per NVIDIA Tesla T4, 16 GB GDDR6, 320 GB/s):
+- FP32 CUDA Cores:         8.1 TFLOPs/s (8,100 GFLOPs/s)
+- FP16 Tensor Cores:      65.0 TFLOPs/s (65,000 GFLOPs/s)
+  (used by QLoRA fp16=True training and AWQ W4A16 FP16-activation inference)
+
+Active Model Compute Profile (Option-A Per-Candidate Readout, L = 700 tokens):
+- Active non-embedding transformer linear params: 357.8M (24 layers x 14.91M)
+  - 151,936-row embed_tokens is a sparse lookup (reads only L rows/seq).
+  - lm_head is skipped in training (logits_to_keep=1) and dropped in ONNX.
+  - RankerEmbeddingProjector + DeepSets heads add < 0.02 GFLOPs/seq.
+- Per-sequence FLOPs at typical prompt length L = 700 tokens:
+  - Forward (causal triangle):  0.501 (linear) + 0.021 (attn) = ~0.522 TFLOPs/seq
+  - Forward (full eager mask):  0.501 (linear) + 0.042 (attn) = ~0.543 TFLOPs/seq
+  - Training useful FLOPs (3x fwd = 1 fwd + 2 bwd):             ~1.57 TFLOPs/seq
+  - Training hardware FLOPs (4x fwd w/ gradient checkpointing): ~2.09 TFLOPs/seq
+
+Why Observed QLoRA MFU Is ~8-11% on Tesla T4 (Not 30-40% Dense FP16 MFU):
+- 4-bit NF4 dequantization (bitsandbytes) stalls every linear forward/backward
+  and gradient-checkpointing recomputation pass.
+- Small micro-batch (B = 4/GPU, L ~ 700 -> M = 2,800 tokens/GPU) with
+  packing=False pads each micro-batch to its longest sequence (~730 tokens).
+- FP32 execution for RMSNorms, Softmax, RankerEmbeddingProjector, per-candidate
+  readout head, embedding forward hook, and optimizer updates.
+
+Measured Sustained Throughput on Kaggle 2x Tesla T4:
+1. QLoRA Training (2x T4 DDP, B=4/GPU, grad_accum=8, eff_batch=64, grad_ckpt=True):
+   - Combined throughput: ~6.8 examples/sec (~3.4 ex/sec per T4, ~9.5 s/step)
+   - Achieved compute/GPU: 5.33 TFLOPs/s useful (~8.2% MFU)
+                           7.10 TFLOPs/s hardware (~10.9% HFU)
+2. PyTorch Evaluation (2x T4 DDP, B=4/GPU, no grad/recompute):
+   - Combined throughput: ~26.5 examples/sec (~13.3 ex/sec per T4)
+3. Exported ONNX Inference (2x T4 striped sharding, B=4/GPU, eager attention):
+   - FP32 ONNX (1,887 MB):   8.9 ex/sec (112.7 ms/q) -> 2.41 TFLOPs/s/GPU (~30% FP32 peak)
+   - AWQ W4A16 (501 MB):    26.2 ex/sec ( 38.1 ms/q) -> 7.13 TFLOPs/s/GPU (~11% FP16 peak)
+     (W4A16 is 3.0x faster than FP32, bounded by 4-bit MatMulNBits unpacking,
+      eager [B, 14, S, S] attention memory traffic, and protected FP32 subgraphs.)
+4. CPU ONNX Inference (4-core Xeon, B=8):
+   - SmoothQuant W8A8:      0.41 ex/sec (2,455 ms/q)
 ================================================================================
 
 ================================================================================
 CPU vs. GPU ROOFLINE & ARITHMETIC INTENSITY ANALYSIS
 ================================================================================
 Definitions:
-  - Arithmetic Intensity (I) = FLOPs / (Data Loads + Stores in Bytes)
-  - Hardware Ridge Point     = (Peak Hardware FLOPs/sec) / (Peak Bandwidth Bytes/sec)
+- Arithmetic Intensity (I) = FLOPs / (Data Loads + Stores in Bytes)
+- Hardware Ridge Point     = (Peak Hardware FLOPs/sec) / (Peak Bandwidth Bytes/sec)
 
 Hardware Specifications & Ridge Points:
-  1. Kaggle CPU (4-core Intel Xeon, AVX2/AVX-512):
-     - Peak FP32 Compute:   ~100 GFLOPS (0.10 TFLOPS)
-     - Memory Bandwidth:    ~20 GB/s
-     - CPU Ridge Point:     100 GFLOPS / 20 GB/s = 5.0 FLOPs/Byte
+1. Kaggle CPU (4-core Intel Xeon, AVX2/AVX-512):
+   - Peak FP32 Compute:   ~100 GFLOPS (0.10 TFLOPS)
+   - Memory Bandwidth:    ~20 GB/s
+   - CPU Ridge Point:     100 GFLOPS / 20 GB/s = 5.0 FLOPs/Byte
 
-  2. NVIDIA Tesla T4 GPU (16 GB GDDR6, 320 GB/s Bandwidth):
-     - Peak FP32 Compute:   8,100 GFLOPS (8.1 TFLOPS)
-       -> FP32 Ridge Point: 8,100 GFLOPS / 320 GB/s = 25.3 FLOPs/Byte
-     - Peak FP16 Tensor Core Compute (used by QLoRA fp16=True): 65,000 GFLOPS (65 TFLOPS)
-       -> FP16 Ridge Point: 65,000 GFLOPS / 320 GB/s = 203.1 FLOPs/Byte
+2. NVIDIA Tesla T4 GPU (16 GB GDDR6, 320 GB/s Bandwidth):
+   - Peak FP32 Compute:   8,100 GFLOPS (8.1 TFLOPS)
+     -> FP32 Ridge Point: 8,100 GFLOPS / 320 GB/s = 25.3 FLOPs/Byte
+   - Peak FP16 Tensor Core Compute (used by QLoRA & W4A16): 65,000 GFLOPS (65 TFLOPS)
+     -> FP16 Ridge Point: 65,000 GFLOPS / 320 GB/s = 203.1 FLOPs/Byte
 
-Operational Arithmetic Intensity of Qwen/Qwen2.5-0.5B-Instruct Supervised Fine-Tune Training:
-  - For a batch of B = 16 prompts of length L = 500 tokens, the batch token count
-    is M = B * L = 8,000 tokens.
-  - For a linear projection W of shape (K, N), GEMM FLOPs = 2 * M * K * N.
-  - Bytes transferred = (0.5 * K * N) [4-bit NF4 weights] + 2 * (M * K + M * N) [FP16 activations].
-  - Because M = 8,000 >> 1, weight loading is amortized across 8,000 tokens,
-    yielding an operational Arithmetic Intensity of I ~ 250 - 400 FLOPs/Byte.
-  - Because I > 203.1 FLOPs/Byte, batched training is strictly COMPUTE-BOUND
-    on both CPU and T4 GPU:
-      * The CPU hits its 100 GFLOPS roof immediately (~35-40 sec/example).
-      * 1x T4 operates near its 65,000 GFLOPS FP16 Tensor Core roof (~25-28 ex/sec).
-      * 2x T4 DDP doubles compute to 130,000 GFLOPS while synchronizing only
-        2.18M trainable parameters (4.3 MB in FP16, taking <2 ms per step over PCIe).
+Operational Arithmetic Intensity (Qwen2.5-0.5B Option-A Reranker):
+1. Batched QLoRA Training (per T4 GPU: B = 4, L = 700 -> M = 2,800 tokens):
+   - For a linear layer W of shape (K, N):
+       GEMM FLOPs = 2 * M * K * N
+       Bytes      = 0.5 * K * N [4-bit NF4 weights] + 2 * (M*K + M*N) [FP16 acts]
+   - Per-projection GEMM intensities at M = 2,800:
+       q_proj / o_proj (896 x 896):    ~431 FLOPs/Byte  (compute-bound)
+       gate / up / down (896 x 4864):  ~709 FLOPs/Byte  (compute-bound)
+       k_proj / v_proj (896 x 128):    ~111 FLOPs/Byte  (bandwidth-bound on FP16)
+   - Overall GEMM work (~88% in FFN + q/o) sits well above the 203.1 FLOPs/Byte
+     FP16 ridge point -> batched training is COMPUTE-BOUND (modulated by NF4
+     dequantization & grad-checkpoint overhead).
+   - 2x T4 DDP doubles aggregate peak to 130 TFLOPS while synchronizing only
+     9.29M trainable parameters (~37.2 MB FP32 / ~18.6 MB FP16) once per
+     8-microbatch optimizer step (~5-10 ms over PCIe, < 0.1% of step time).
 
- ===> use the T4x2 GPUs
+2. Single-Pass ONNX Inference (L = 700, eager ONNX attention):
+   - Active weights streamed per forward pass (embed_tokens reads only B*S rows):
+       FP32 ONNX:        1,431 MB (24 layers FP32)
+       SmoothQuant W8A8:   737 MB (22 mid layers 6x INT8; down_proj + L0/L23 FP32)
+       AWQ W4A16:          251 MB (22 mid layers 7x 4-bit blk=32; L0/L23 FP16)
+   - End-to-end traffic (weights + linear activations + [B, 14, S, S] attention):
+       W4A16 (B=1, S=700): ~522-543 GFLOPs / ~2.36 GB  -> ~221-230 FLOPs/Byte
+       W4A16 (B=4, S=700): ~2.09-2.17 TFLOPs / ~8.68 GB -> ~241-250 FLOPs/Byte
+       FP32  (B=4, S=700): ~2.09-2.17 TFLOPs / ~18.3 GB -> ~114-119 FLOPs/Byte
+       W8A8  (B=8, S=700): ~4.18-4.35 TFLOPs / ~34.4 GB -> ~121-126 FLOPs/Byte
+   - Result: Even single-query prefill (B=1, S=700) sits near/above the T4 FP16
+     ridge point (203 FLOPs/Byte) and far above the CPU ridge point (5 FLOPs/Byte),
+     explaining why 2x T4 AWQ W4A16 (38.1 ms/q) is ~64x faster than CPU W8A8
+     (2,455 ms/q).
+
+ ===> Use T4x2 GPUs for training and GPU AWQ W4A16 for serving.
 ================================================================================
 
-Runtime Complexity
+================================================================================
+RUNTIME COMPLEXITY & STAGE-2 vs. STAGE-3 COMPARISON
+================================================================================
+Qwen2.5-0.5B Option-A Reranker (Single-Query Prefill, B = 1):
+   Let:
+      S            = sequence length (typical S = 700; max S = 1024 tokens,
+                     holding system prompt + max_prompt_history=10 + K=20 candidates)
+      E_causal     = S * (S + 1) / 2
+                     (245,350 edges at S = 700; 524,800 edges at S = 1024)
+      L            = 24 transformer layers
+      H            = 896 hidden dim (K_q = 14 query heads, K_kv = 2 KV heads, d_k = 64)
+      d_ffn        = 4864 (gate_proj, up_proj, down_proj)
+      K            = 20 candidates, d_ranker_emb = 24
 
-   Let
-      V = S = max sequence length = 1024 tokens
-          and includes the K=20 candidates, the max_prompt_history=10, system instructions
-      E_causal attending to all previous tokens
-          = S * (S+1) / 2 ~ (1024^2)/2 = 524_288 edges
+   Complexity per forward pass:
+      Node projections + FFN:  O(L * S * (H^2_attn + 3 * H * d_ffn))
+        where H^2_attn = 2*H^2 + 2*H*(K_kv * d_k) = 1,835,008
+              H^2_attn + 3*H*d_ffn = 14,909,440 params/layer (357.8M across 24 layers)
+      Causal edge attention:   O(L * E_causal * H)
+      Projector + Option-A DeepSets readout head:
+                               O(K * (d_ranker_emb * 256 + H * 256))  (~19.9 MFLOPs, < 0.004%)
 
-      L = the 24 transformer layers in Qwen2.5-0.5B-Instruct
-      d_ffn = 4864 for gate_proj, up_proj, down_proj
-      k = 20
-      d_ranker_emb = 24
-      H = hidden dim = 896
-          K_q = 14 query heads
-          K_kv = 2 key value heads via grouped query attentions d_k=64
-      F_0 = 24 for RANKER_OUT_FEATURES
+   Concrete Single-Query Counts (B = 1):
+      At typical S = 700 (actual p50 prompt length):
+        Node FLOPs:             500,957 MFLOPs (501.0 GFLOPs)
+        Edge FLOPs (causal):     21,104 MFLOPs ( 21.1 GFLOPs; 42.1 GF full eager mask)
+        Total FLOPs (causal):   522,081 MFLOPs (522.1 GFLOPs)
+        Memory traffic (W4A16): ~2,357 MB (251 MB active weights + ~2,106 MB acts/attn)
+        Arithmetic intensity:   ~221 FLOPs/Byte (causal) / ~230 FLOPs/Byte (eager)
 
-   the runtime complexity node projection + FFN ops:
-      O(S * (H^2_attn + 3 * H * d_ffn))
-           where H^2_attn = 2*H^2 + 2*H*(K_kv * d_k) = 2*(896^2) + 2*(896*128) = 1_835_008
-   the runtime complexity of the edge attention ops:
-      O(E_causal * H)
-   total is sum of those
-
-     node FLOPs: 732_840 MFLOPs (details omitted)
-     edge FLOPs: 90_194 MFLOPs (details omitted)
-     total FLOPs: 823_034 MFLOPs
-     memory traffic: 410 MB  for W8A8, 285 MB for W4A16 (details omitted)
-     arithmetic intensity: 2.01 FLOPs/Byte
+      At worst-case S = 1024 (MAX_SEQ_TOKEN_LENGTH):
+        Node FLOPs:             732,829 MFLOPs (732.8 GFLOPs)
+        Edge FLOPs (causal):     45,141 MFLOPs ( 45.1 GFLOPs; 90.2 GF full eager mask)
+        Total FLOPs (causal):   777,990 MFLOPs (778.0 GFLOPs; 823.0 GF full eager mask)
+        Memory traffic (W4A16): ~4,001 MB (251 MB active weights + ~3,750 MB acts/attn)
+        Arithmetic intensity:   ~194 FLOPs/Byte (causal) / ~206 FLOPs/Byte (eager)
 
    ------------
 
-   The GatV2 ranker has r.t.c. O(V*F + E*F)
-       where  V is number of nodes, E is number of edges and F is number of features
-     more specifically
-         O( sum_{l=1,L}( V * F^(l)_in * H^(l) + E * H^(l) ) )
-     node FLOPs: 8.6 MLOPs (details omitted)
-     edge FLOPs: 23.76 MFLOPs (details omitted)
-     total FLOPs: 32.36 MFLOPs
-     memory traffic: 48.32 MB (details omitted)
-     arithmetic intensity: 0.67 FLOPs/Byte
+   Stage-2 GATv2 Ranker:
+      Complexity: O(sum_{l=1..L} (V * F^(l)_in * H^(l) + E * H^(l)))
+      Node FLOPs:               8.60 MFLOPs
+      Edge FLOPs:              23.76 MFLOPs
+      Total FLOPs:             32.36 MFLOPs
+      Memory traffic:          48.32 MB
+      Arithmetic intensity:     0.67 FLOPs/Byte (strictly memory-bandwidth-bound)
 
-So the reranker has 25_000 times more compute density,
-    almost 10 times more bytes moved, and 3 times higher arithmetic intensity.
+   Stage-3 vs. Stage-2 Ratios (at typical S = 700, W4A16 B = 1):
+      - Compute (FLOPs):          ~16,100x more (~24,000x at S = 1024)
+      - Memory traffic (Bytes):   ~49x more (~5.2x on weights alone; ~83x at S = 1024)
+      - Arithmetic intensity:     ~330x higher (~221 vs. 0.67 FLOPs/Byte), shifting the
+                                  workload from bandwidth-bound (Stage-2 GATv2) to
+                                  compute-bound (Stage-3 Qwen2.5-0.5B prefill).

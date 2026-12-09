@@ -1,0 +1,10 @@
+{
+  "automated_conclusions": [
+    "MODERATE CHURN (Reranker vs Ranker): Retains 53.8% of Ranker's top-5 items.",
+    "MODERATE RE-RANKING (Reranker vs Ranker): Relative ordering shifts moderately (Spearman rho=0.39)."
+  ],
+  "metrics": {
+    "mean_overlap_at_5": 0.5383999999999994,
+    "mean_spearman_rho_at_5": 0.3925925925925927
+  }
+}

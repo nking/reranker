@@ -1,0 +1,35 @@
+{
+  "GATv2_spherical_fidelity_movie": {
+    "mean_angle_deg_avg": 1.1657765584299205,
+    "mean_resultant_length_avg": 0.9996519670206737,
+    "mean_resultant_length_p10": 0.9991937614204809,
+    "n_multi_occurrence_entities": 1792,
+    "n_unique_entities": 1826,
+    "p90_angle_deg_avg": 1.8163798014387245,
+    "pct_context_polysemous_r_lt_070": 0.0,
+    "pct_high_fidelity_r_ge_090": 1.0,
+    "robust_mad_angle_deg_avg": 0.33845318756454396,
+    "spherical_variance_avg": 0.00034803297932628485,
+    "vmf_kappa_median": 54552.17543583936
+  },
+  "GATv2_spherical_fidelity_user": {
+    "mean_angle_deg_avg": 0.61723375124324,
+    "mean_resultant_length_avg": 0.9997340644508715,
+    "mean_resultant_length_p10": 0.9994553561168876,
+    "n_multi_occurrence_entities": 4425,
+    "n_unique_entities": 5096,
+    "p90_angle_deg_avg": 0.9052270615536787,
+    "pct_context_polysemous_r_lt_070": 0.0,
+    "pct_high_fidelity_r_ge_090": 0.999774011299435,
+    "robust_mad_angle_deg_avg": 0.0439500404277613,
+    "spherical_variance_avg": 0.00026593554912845985,
+    "vmf_kappa_median": 114995.24961252719
+  },
+  "cross_modality_geometry": {
+    "modality_gap_l2": 0.41222712203550255,
+    "n_movies": 1826,
+    "n_users": 5096,
+    "user_top15_movie_sim": 0.8253684146227417,
+    "user_top1_movie_sim": 0.8689249638392
+  }
+}

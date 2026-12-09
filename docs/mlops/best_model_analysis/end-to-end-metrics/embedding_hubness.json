@@ -1,0 +1,92 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (ranker_20): The retrieval distribution is moderately right-skewed (Skewness: 3.3). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.50)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_20_ranker_20": 167.2332810047096,
+      "hub_exposure_mean_nk_k_20_user_tier_0_ranker_20": 149.23902671755724,
+      "hub_exposure_mean_nk_k_20_user_tier_1_ranker_20": 169.8858044674652,
+      "hub_exposure_mean_nk_k_20_user_tier_2_ranker_20": 178.35354535974972,
+      "hub_exposure_mean_sim_k_20_ranker_20": 0.30791748002110814,
+      "hubness_centroid_corr_k_20_ranker_20": 0.4974978035902408,
+      "hubness_max_nk_k_20_ranker_20": 527.0,
+      "hubness_skewness_k_20_ranker_20": 3.281591353990932
+    }
+  },
+  "ranker_5": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (ranker_5): The retrieval distribution is moderately right-skewed (Skewness: 5.8). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.29)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_5_ranker_5": 4.548799999999999,
+      "hub_exposure_mean_nk_k_5_user_tier_0_ranker_5": 4.129411764705884,
+      "hub_exposure_mean_nk_k_5_user_tier_1_ranker_5": 4.544736842105263,
+      "hub_exposure_mean_nk_k_5_user_tier_2_ranker_5": 5.017021276595745,
+      "hub_exposure_mean_sim_k_5_ranker_5": 0.27716049248011554,
+      "hubness_centroid_corr_k_5_ranker_5": 0.2869335351561138,
+      "hubness_max_nk_k_5_ranker_5": 18.0,
+      "hubness_skewness_k_5_ranker_5": 5.836168162694832
+    }
+  },
+  "reranker_5": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (reranker_5): The retrieval distribution is moderately right-skewed (Skewness: 6.0). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.33)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_5_reranker_5": 4.1936,
+      "hub_exposure_mean_nk_k_5_user_tier_0_reranker_5": 3.6823529411764704,
+      "hub_exposure_mean_nk_k_5_user_tier_1_reranker_5": 4.165789473684211,
+      "hub_exposure_mean_nk_k_5_user_tier_2_reranker_5": 4.838297872340426,
+      "hub_exposure_mean_sim_k_5_reranker_5": 0.31752292595880577,
+      "hubness_centroid_corr_k_5_reranker_5": 0.33116621147312625,
+      "hubness_max_nk_k_5_reranker_5": 17.0,
+      "hubness_skewness_k_5_reranker_5": 5.953077032060737
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "HEALTHY LATENT SPACE (retrieval_ann_100): Skewness is low (1.8), indicating recommendation volume is naturally distributed without geometric black holes."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_100_retrieval_ann_100": 399.82915227629513,
+      "hub_exposure_mean_nk_k_100_user_tier_0_retrieval_ann_100": 396.63073473282446,
+      "hub_exposure_mean_nk_k_100_user_tier_1_retrieval_ann_100": 398.4426999028812,
+      "hub_exposure_mean_nk_k_100_user_tier_2_retrieval_ann_100": 407.79025026068825,
+      "hub_exposure_mean_sim_k_100_retrieval_ann_100": 0.23009159960879885,
+      "hubness_centroid_corr_k_100_retrieval_ann_100": 0.6575294695253436,
+      "hubness_max_nk_k_100_retrieval_ann_100": 1077.0,
+      "hubness_skewness_k_100_retrieval_ann_100": 1.7902915343513015
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (retrieval_ann_20): The retrieval distribution is moderately right-skewed (Skewness: 3.1). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.53)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_20_retrieval_ann_20": 153.13445839874413,
+      "hub_exposure_mean_nk_k_20_user_tier_0_retrieval_ann_20": 150.3384541984733,
+      "hub_exposure_mean_nk_k_20_user_tier_1_retrieval_ann_20": 152.89648753641956,
+      "hub_exposure_mean_nk_k_20_user_tier_2_retrieval_ann_20": 156.95646506777896,
+      "hub_exposure_mean_sim_k_20_retrieval_ann_20": 0.31531331744563734,
+      "hubness_centroid_corr_k_20_retrieval_ann_20": 0.5335876288209548,
+      "hubness_max_nk_k_20_retrieval_ann_20": 478.0,
+      "hubness_skewness_k_20_retrieval_ann_20": 3.111236646061931
+    }
+  },
+  "retrieval_ann_5": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (retrieval_ann_5): The retrieval distribution is moderately right-skewed (Skewness: 4.5). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.40)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_5_retrieval_ann_5": 3.6672000000000007,
+      "hub_exposure_mean_nk_k_5_user_tier_0_retrieval_ann_5": 3.521568627450981,
+      "hub_exposure_mean_nk_k_5_user_tier_1_retrieval_ann_5": 3.685526315789474,
+      "hub_exposure_mean_nk_k_5_user_tier_2_retrieval_ann_5": 3.7659574468085095,
+      "hub_exposure_mean_sim_k_5_retrieval_ann_5": 0.36927464538114146,
+      "hubness_centroid_corr_k_5_retrieval_ann_5": 0.39952638406595636,
+      "hubness_max_nk_k_5_retrieval_ann_5": 11.0,
+      "hubness_skewness_k_5_retrieval_ann_5": 4.456966819178709
+    }
+  }
+}

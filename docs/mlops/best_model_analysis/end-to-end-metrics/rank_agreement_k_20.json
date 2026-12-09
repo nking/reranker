@@ -1,0 +1,10 @@
+{
+  "automated_conclusions": [
+    "MODERATE CHURN (Ranker vs Retriever): Retains 24.8% of Retriever's top-20 items.",
+    "AGGRESSIVE RE-RANKING (Ranker vs Retriever): Surviving items are heavily re-ordered (Spearman rho=-0.07)."
+  ],
+  "metrics": {
+    "mean_overlap_at_20": 0.24758634222919906,
+    "mean_spearman_rho_at_20": -0.0689044764759051
+  }
+}

@@ -1,0 +1,198 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (ranker_20): Global Inter-list Diversity is 98.21%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (ranker_20): Mean Jaccard overlap (1.79%) is 6.9x random chance (0.26%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (ranker_20): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (ranker_20): Model ILD (0.4492) retains 46.3% of random catalog diversity (0.9697), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_20_ranker_20": 0.9974180222050091,
+      "expected_random_jaccard_k_20_ranker_20": 0.002581977794990963,
+      "ild_diversity_ratio_k_20_ranker_20": 0.4631825400275727,
+      "ild_diversity_ratio_k_20_user_tier_0_ranker_20": 0.5076484969804915,
+      "ild_diversity_ratio_k_20_user_tier_1_ranker_20": 0.4559304718390667,
+      "ild_diversity_ratio_k_20_user_tier_2_ranker_20": 0.4379492926319901,
+      "ild_random_baseline_k_20_ranker_20": 0.9697462906341842,
+      "interlist_diversity_mean_k_20_ranker_20": 0.9820927904016172,
+      "interlist_diversity_mean_k_20_user_tier_0_ranker_20": 0.9842744087352312,
+      "interlist_diversity_mean_k_20_user_tier_1_ranker_20": 0.9817877214060066,
+      "interlist_diversity_mean_k_20_user_tier_2_ranker_20": 0.9806913536068451,
+      "intralist_diversity_mean_k_20_ranker_20": 0.44916955007825815,
+      "intralist_diversity_mean_k_20_user_tier_0_ranker_20": 0.4922902468928505,
+      "intralist_diversity_mean_k_20_user_tier_1_ranker_20": 0.4421368838530283,
+      "intralist_diversity_mean_k_20_user_tier_2_ranker_20": 0.42469970201573726,
+      "jaccard_multiplier_vs_random_k_20_ranker_20": 6.935462277453646,
+      "jaccard_multiplier_vs_random_k_20_user_tier_0_ranker_20": 6.090521496844957,
+      "jaccard_multiplier_vs_random_k_20_user_tier_1_ranker_20": 7.053615499453659,
+      "jaccard_multiplier_vs_random_k_20_user_tier_2_ranker_20": 7.478238748068886,
+      "mean_jaccard_similarity_k_20_ranker_20": 0.017907209598382767,
+      "mean_jaccard_similarity_k_20_user_tier_0_ranker_20": 0.0157255912647688,
+      "mean_jaccard_similarity_k_20_user_tier_1_ranker_20": 0.018212278593993436,
+      "mean_jaccard_similarity_k_20_user_tier_2_ranker_20": 0.019308646393154882
+    }
+  },
+  "ranker_5": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (ranker_5): Global Inter-list Diversity is 99.18%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (ranker_5): Mean Jaccard overlap (0.82%) is 12.7x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (ranker_5): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (ranker_5): Model ILD (0.4488) retains 46.9% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_5_ranker_5": 0.9993557531245973,
+      "expected_random_jaccard_k_5_ranker_5": 0.0006442468754026543,
+      "ild_diversity_ratio_k_5_ranker_5": 0.4686091430143624,
+      "ild_diversity_ratio_k_5_user_tier_0_ranker_5": 0.5090247146277945,
+      "ild_diversity_ratio_k_5_user_tier_1_ranker_5": 0.4693192647933789,
+      "ild_diversity_ratio_k_5_user_tier_2_ranker_5": 0.42245738423360585,
+      "ild_random_baseline_k_5_ranker_5": 0.9577820031490273,
+      "interlist_diversity_mean_k_5_ranker_5": 0.9918129661503154,
+      "interlist_diversity_mean_k_5_user_tier_0_ranker_5": 0.9928218944873798,
+      "interlist_diversity_mean_k_5_user_tier_1_ranker_5": 0.9918263278678625,
+      "interlist_diversity_mean_k_5_user_tier_2_ranker_5": 0.990674959208668,
+      "intralist_diversity_mean_k_5_ranker_5": 0.44882540369024504,
+      "intralist_diversity_mean_k_5_user_tier_0_ranker_5": 0.487534710828571,
+      "intralist_diversity_mean_k_5_user_tier_1_ranker_5": 0.4495055455502312,
+      "intralist_diversity_mean_k_5_user_tier_2_ranker_5": 0.4046220797163613,
+      "jaccard_multiplier_vs_random_k_5_ranker_5": 12.707913941480365,
+      "jaccard_multiplier_vs_random_k_5_user_tier_0_ranker_5": 11.141855376689096,
+      "jaccard_multiplier_vs_random_k_5_user_tier_1_ranker_5": 12.687173883503808,
+      "jaccard_multiplier_vs_random_k_5_user_tier_2_ranker_5": 14.47432831630554,
+      "mean_jaccard_similarity_k_5_ranker_5": 0.008187033849684555,
+      "mean_jaccard_similarity_k_5_user_tier_0_ranker_5": 0.007178105512620214,
+      "mean_jaccard_similarity_k_5_user_tier_1_ranker_5": 0.008173672132137488,
+      "mean_jaccard_similarity_k_5_user_tier_2_ranker_5": 0.009325040791332007
+    }
+  },
+  "reranker_5": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (reranker_5): Global Inter-list Diversity is 99.26%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (reranker_5): Mean Jaccard overlap (0.74%) is 11.4x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (reranker_5): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (reranker_5): Model ILD (0.4482) retains 46.8% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_5_reranker_5": 0.9993557531245973,
+      "expected_random_jaccard_k_5_reranker_5": 0.0006442468754026543,
+      "ild_diversity_ratio_k_5_reranker_5": 0.4679812778186863,
+      "ild_diversity_ratio_k_5_user_tier_0_reranker_5": 0.5078138470427429,
+      "ild_diversity_ratio_k_5_user_tier_1_reranker_5": 0.47236501410880904,
+      "ild_diversity_ratio_k_5_user_tier_2_reranker_5": 0.41058151299899337,
+      "ild_random_baseline_k_5_reranker_5": 0.9577820031490273,
+      "interlist_diversity_mean_k_5_reranker_5": 0.9926251035889588,
+      "interlist_diversity_mean_k_5_user_tier_0_reranker_5": 0.9937984118234533,
+      "interlist_diversity_mean_k_5_user_tier_1_reranker_5": 0.9927168993434055,
+      "interlist_diversity_mean_k_5_user_tier_2_reranker_5": 0.9910550679584259,
+      "intralist_diversity_mean_k_5_reranker_5": 0.44822404570542285,
+      "intralist_diversity_mean_k_5_user_tier_0_reranker_5": 0.48637496364741206,
+      "intralist_diversity_mean_k_5_user_tier_1_reranker_5": 0.45242270943065366,
+      "intralist_diversity_mean_k_5_user_tier_2_reranker_5": 0.39324758397613424,
+      "jaccard_multiplier_vs_random_k_5_reranker_5": 11.447314209218096,
+      "jaccard_multiplier_vs_random_k_5_user_tier_0_reranker_5": 9.62610516763579,
+      "jaccard_multiplier_vs_random_k_5_user_tier_1_reranker_5": 11.30482883916605,
+      "jaccard_multiplier_vs_random_k_5_user_tier_2_reranker_5": 13.884323514931308,
+      "mean_jaccard_similarity_k_5_reranker_5": 0.007374896411041165,
+      "mean_jaccard_similarity_k_5_user_tier_0_reranker_5": 0.006201588176546702,
+      "mean_jaccard_similarity_k_5_user_tier_1_reranker_5": 0.007283100656594543,
+      "mean_jaccard_similarity_k_5_user_tier_2_reranker_5": 0.008944932041574094
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (retrieval_ann_100): Global Inter-list Diversity is 95.46%. The model successfully delivers highly unique slates customized to individual users.",
+      "[HYPER-PERSONALIZED SLATES] (retrieval_ann_100): Mean Jaccard overlap (4.54%) aligns closely with random chance (1.30%, 3.5x). Candidate slates are highly individualized across users.",
+      "HIGH BREADTH (retrieval_ann_100): Intra-list Diversity is high (0.48), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_100): Model ILD (0.4758) retains 49.1% of random catalog diversity (0.9685), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_100_retrieval_ann_100": 0.9869553874249934,
+      "expected_random_jaccard_k_100_retrieval_ann_100": 0.013044612575006522,
+      "ild_diversity_ratio_k_100_retrieval_ann_100": 0.49124569896645454,
+      "ild_diversity_ratio_k_100_user_tier_0_retrieval_ann_100": 0.5272511191445901,
+      "ild_diversity_ratio_k_100_user_tier_1_retrieval_ann_100": 0.48301460094264564,
+      "ild_diversity_ratio_k_100_user_tier_2_retrieval_ann_100": 0.47841168587871696,
+      "ild_random_baseline_k_100_retrieval_ann_100": 0.9685158536309055,
+      "interlist_diversity_mean_k_100_retrieval_ann_100": 0.954648504261896,
+      "interlist_diversity_mean_k_100_user_tier_0_retrieval_ann_100": 0.9558515061458089,
+      "interlist_diversity_mean_k_100_user_tier_1_retrieval_ann_100": 0.954628190524993,
+      "interlist_diversity_mean_k_100_user_tier_2_retrieval_ann_100": 0.953399289620553,
+      "intralist_diversity_mean_k_100_retrieval_ann_100": 0.47577924747700656,
+      "intralist_diversity_mean_k_100_user_tier_0_retrieval_ann_100": 0.510651067736173,
+      "intralist_diversity_mean_k_100_user_tier_1_retrieval_ann_100": 0.4678072985481576,
+      "intralist_diversity_mean_k_100_user_tier_2_retrieval_ann_100": 0.4633493023358262,
+      "jaccard_multiplier_vs_random_k_100_retrieval_ann_100": 3.476645663283056,
+      "jaccard_multiplier_vs_random_k_100_user_tier_0_retrieval_ann_100": 3.3844235388622868,
+      "jaccard_multiplier_vs_random_k_100_user_tier_1_retrieval_ann_100": 3.478202914354034,
+      "jaccard_multiplier_vs_random_k_100_user_tier_2_retrieval_ann_100": 3.5724104576884086,
+      "mean_jaccard_similarity_k_100_retrieval_ann_100": 0.04535149573810404,
+      "mean_jaccard_similarity_k_100_user_tier_0_retrieval_ann_100": 0.04414849385419106,
+      "mean_jaccard_similarity_k_100_user_tier_1_retrieval_ann_100": 0.04537180947500696,
+      "mean_jaccard_similarity_k_100_user_tier_2_retrieval_ann_100": 0.04660071037944702
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (retrieval_ann_20): Global Inter-list Diversity is 98.29%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (retrieval_ann_20): Mean Jaccard overlap (1.71%) is 6.6x random chance (0.26%). Slates share core popular hubs while retaining user-specific targeting.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_20): Model ILD (0.3207) retains 33.1% of random catalog diversity (0.9697), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_20_retrieval_ann_20": 0.9974180222050091,
+      "expected_random_jaccard_k_20_retrieval_ann_20": 0.002581977794990963,
+      "ild_diversity_ratio_k_20_retrieval_ann_20": 0.3307158821536554,
+      "ild_diversity_ratio_k_20_user_tier_0_retrieval_ann_20": 0.37491386443705044,
+      "ild_diversity_ratio_k_20_user_tier_1_retrieval_ann_20": 0.320818106797566,
+      "ild_diversity_ratio_k_20_user_tier_2_retrieval_ann_20": 0.3142974698929276,
+      "ild_random_baseline_k_20_retrieval_ann_20": 0.9697462906341844,
+      "interlist_diversity_mean_k_20_retrieval_ann_20": 0.9828961982527935,
+      "interlist_diversity_mean_k_20_user_tier_0_retrieval_ann_20": 0.9835342114569167,
+      "interlist_diversity_mean_k_20_user_tier_1_retrieval_ann_20": 0.9828775849282836,
+      "interlist_diversity_mean_k_20_user_tier_2_retrieval_ann_20": 0.9822589289321365,
+      "intralist_diversity_mean_k_20_retrieval_ann_20": 0.3207104999723194,
+      "intralist_diversity_mean_k_20_user_tier_0_retrieval_ann_20": 0.3635713293451571,
+      "intralist_diversity_mean_k_20_user_tier_1_retrieval_ann_20": 0.31111216903522126,
+      "intralist_diversity_mean_k_20_user_tier_2_retrieval_ann_20": 0.3047888055843758,
+      "jaccard_multiplier_vs_random_k_20_retrieval_ann_20": 6.624302416693075,
+      "jaccard_multiplier_vs_random_k_20_user_tier_0_retrieval_ann_20": 6.377199902736177,
+      "jaccard_multiplier_vs_random_k_20_user_tier_1_retrieval_ann_20": 6.631511357275767,
+      "jaccard_multiplier_vs_random_k_20_user_tier_2_retrieval_ann_20": 6.87111682458353,
+      "mean_jaccard_similarity_k_20_retrieval_ann_20": 0.017103801747206493,
+      "mean_jaccard_similarity_k_20_user_tier_0_retrieval_ann_20": 0.016465788543083337,
+      "mean_jaccard_similarity_k_20_user_tier_1_retrieval_ann_20": 0.017122415071716413,
+      "mean_jaccard_similarity_k_20_user_tier_2_retrieval_ann_20": 0.01774107106786349
+    }
+  },
+  "retrieval_ann_5": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (retrieval_ann_5): Global Inter-list Diversity is 99.37%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (retrieval_ann_5): Mean Jaccard overlap (0.63%) is 9.8x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_5): Model ILD (0.2191) retains 22.9% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ],
+    "metrics": {
+      "expected_random_iud_k_5_retrieval_ann_5": 0.9993557531245973,
+      "expected_random_jaccard_k_5_retrieval_ann_5": 0.0006442468754026543,
+      "ild_diversity_ratio_k_5_retrieval_ann_5": 0.22876642544904768,
+      "ild_diversity_ratio_k_5_user_tier_0_retrieval_ann_5": 0.2747304499431032,
+      "ild_diversity_ratio_k_5_user_tier_1_retrieval_ann_5": 0.21794259229647384,
+      "ild_diversity_ratio_k_5_user_tier_2_retrieval_ann_5": 0.21389530608722598,
+      "ild_random_baseline_k_5_retrieval_ann_5": 0.9577820031490273,
+      "interlist_diversity_mean_k_5_retrieval_ann_5": 0.9936875119525723,
+      "interlist_diversity_mean_k_5_user_tier_0_retrieval_ann_5": 0.9941337088159676,
+      "interlist_diversity_mean_k_5_user_tier_1_retrieval_ann_5": 0.993633368058701,
+      "interlist_diversity_mean_k_5_user_tier_2_retrieval_ann_5": 0.9933784445448125,
+      "intralist_diversity_mean_k_5_retrieval_ann_5": 0.2191083652198315,
+      "intralist_diversity_mean_k_5_user_tier_0_retrieval_ann_5": 0.26313188067253895,
+      "intralist_diversity_mean_k_5_user_tier_1_retrieval_ann_5": 0.20874149262120847,
+      "intralist_diversity_mean_k_5_user_tier_2_retrieval_ann_5": 0.20486507472839763,
+      "jaccard_multiplier_vs_random_k_5_retrieval_ann_5": 9.798243947217241,
+      "jaccard_multiplier_vs_random_k_5_user_tier_0_retrieval_ann_5": 9.105657175855042,
+      "jaccard_multiplier_vs_random_k_5_user_tier_1_retrieval_ann_5": 9.882286099284386,
+      "jaccard_multiplier_vs_random_k_5_user_tier_2_retrieval_ann_5": 10.277978377542036,
+      "mean_jaccard_similarity_k_5_retrieval_ann_5": 0.006312488047427678,
+      "mean_jaccard_similarity_k_5_user_tier_0_retrieval_ann_5": 0.005866291184032368,
+      "mean_jaccard_similarity_k_5_user_tier_1_retrieval_ann_5": 0.00636663194129905,
+      "mean_jaccard_similarity_k_5_user_tier_2_retrieval_ann_5": 0.0066215554551875
+    }
+  }
+}

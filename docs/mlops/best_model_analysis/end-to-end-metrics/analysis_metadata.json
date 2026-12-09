@@ -1,0 +1,45 @@
+{
+  "analysis_type": "Stage1Stage2Stage3",
+  "evaluated_slates": [
+    {
+      "k": 100,
+      "n_users": 5096,
+      "tag": "retrieval_ann_100"
+    },
+    {
+      "k": 20,
+      "n_users": 5096,
+      "tag": "retrieval_ann_20"
+    },
+    {
+      "k": 20,
+      "n_users": 5096,
+      "tag": "ranker_20"
+    },
+    {
+      "k": 5,
+      "n_users": 250,
+      "tag": "retrieval_ann_5"
+    },
+    {
+      "k": 5,
+      "n_users": 250,
+      "tag": "ranker_5"
+    },
+    {
+      "k": 5,
+      "n_users": 250,
+      "tag": "reranker_5"
+    }
+  ],
+  "n_users_reranked_eval": 250,
+  "n_users_total": 5096,
+  "num_candidates": 100,
+  "query_version_num": 1,
+  "ranker_top_k": 20,
+  "ranker_version_num": 3,
+  "reranker_active_rate": 1.0,
+  "reranker_quantize_mode": "smoothquant_w8a8",
+  "reranker_top_k": 5,
+  "reranker_version_num": 1
+}

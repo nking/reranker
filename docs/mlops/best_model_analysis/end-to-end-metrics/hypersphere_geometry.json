@@ -1,0 +1,72 @@
+{
+  "gatv2": {
+    "automated_conclusions": [
+      "MODERATE ITEM UNIFORMITY (gatv2): Items are adequately distributed (-2.16).",
+      "LOW MOVIE HUBNESS (gatv2): Intrinsic k-NN occurrence skewness is well-controlled (0.41, Anti-hubs: 0.1%, Max Hub: 53).",
+      "USER MANIFOLD COLLAPSE WARNING (gatv2): Global User Uniformity is high (-1.62). User query vectors are clumping into restricted islands on the hypersphere.",
+      "HEALTHY MULTI-INTEREST ALIGNMENT (gatv2): Average positive pair squared distance is 0.98 (Tier 0: 1.16, Tier 1: 0.97, Tier 2: 0.81)."
+    ],
+    "metrics": {
+      "alignment_global": 1.0534209347456163,
+      "alignment_movie_tier_0": 1.100099641859952,
+      "alignment_movie_tier_1": 0.9942847544415285,
+      "alignment_movie_tier_2": 1.0536204661226654,
+      "alignment_n_pairs": 34361.0,
+      "alignment_user_tier_0": 1.1644114909449803,
+      "alignment_user_tier_1": 0.9661471682058727,
+      "alignment_user_tier_2": 0.8056530820162335,
+      "hubness_item_k20_antihub_pct": 0.000547645125958379,
+      "hubness_item_k20_max_count": 53.0,
+      "hubness_item_k20_mean_movie_tier_0": 20.527710843373494,
+      "hubness_item_k20_mean_movie_tier_1": 20.803343166175026,
+      "hubness_item_k20_mean_movie_tier_2": 17.370558375634516,
+      "hubness_item_k20_skewness": 0.4146967236614614,
+      "movie_potential_mean_tier_0": -2.0415423096523826,
+      "movie_potential_mean_tier_1": -2.1596072357947684,
+      "movie_potential_mean_tier_2": -2.4490468861116783,
+      "uniformity_global_item": -2.156175554207366,
+      "uniformity_global_user": -1.6224607776117324,
+      "uniformity_movie_tier_0": -1.6963943959835122,
+      "uniformity_movie_tier_1": -2.082008333226743,
+      "uniformity_movie_tier_2": -2.3105800683264355,
+      "uniformity_user_tier_0": -1.5134494944774874,
+      "uniformity_user_tier_1": -1.579843595057186,
+      "uniformity_user_tier_2": -1.5934864132920714
+    }
+  },
+  "twotower": {
+    "automated_conclusions": [
+      "HEALTHY ITEM DISPERSION (twotower): Global Item Uniformity is excellent (-2.83). Movies are well-distributed across the hypersphere.",
+      "LOW MOVIE HUBNESS (twotower): Intrinsic k-NN occurrence skewness is well-controlled (0.55, Anti-hubs: 0.1%, Max Hub: 54).",
+      "USER GEOMETRY HEALTHY (twotower): Global User Uniformity (-2.92), Power users (Tier 0: -2.89), and Light users (Tier 2: -2.90) are well-spread across the hypersphere.",
+      "WEAK ALIGNMENT WARNING (twotower): Average positive pair squared distance is 1.70 (Orthogonal/Random=2.0, Max=4.0). User embeddings struggle to align with held-out positives."
+    ],
+    "metrics": {
+      "alignment_global": 1.7397472108657697,
+      "alignment_movie_tier_0": 1.7861693973979242,
+      "alignment_movie_tier_1": 1.6759256915204321,
+      "alignment_movie_tier_2": 1.7910861614300873,
+      "alignment_n_pairs": 48285.0,
+      "alignment_user_tier_0": 1.8114588688282351,
+      "alignment_user_tier_1": 1.6784679421054813,
+      "alignment_user_tier_2": 1.6197269372177945,
+      "hubness_item_k20_antihub_pct": 0.0007725985063095545,
+      "hubness_item_k20_max_count": 54.0,
+      "hubness_item_k20_mean_movie_tier_0": 18.565371024734983,
+      "hubness_item_k20_mean_movie_tier_1": 18.521201413427562,
+      "hubness_item_k20_mean_movie_tier_2": 22.052501544163064,
+      "hubness_item_k20_skewness": 0.5465725774452814,
+      "movie_potential_mean_tier_0": -3.1114734499210965,
+      "movie_potential_mean_tier_1": -2.953457767922455,
+      "movie_potential_mean_tier_2": -2.7336782478132022,
+      "uniformity_global_item": -2.83155383496592,
+      "uniformity_global_user": -2.917832678503355,
+      "uniformity_movie_tier_0": -2.8558978617274855,
+      "uniformity_movie_tier_1": -2.8621285495500737,
+      "uniformity_movie_tier_2": -2.36280766679898,
+      "uniformity_user_tier_0": -2.887468606458977,
+      "uniformity_user_tier_1": -2.909406198648672,
+      "uniformity_user_tier_2": -2.896356681060436
+    }
+  }
+}

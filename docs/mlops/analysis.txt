@@ -1,36 +1,72 @@
 
 +-------------------------------------------------------------------------+
-| TRAINING PHASE (see prototype in sft_test.py)
-|   - given a batch of user requests having user_id, movie_id, rating, timestamp,
-|     - format request inp to tower QUERY model.  response is user_embedding.
-|     - get top 100 candidates (movie_ids) from ANN INDEXER.
-|     - format diagnostic request inp to RANKER model.
-|          response is candidate scores, enhanced user_embedding, enhanced movie_embeddings.
-|     - for training phase, persist that to parquet.  it will be read from parquet for training.
-|     - for inference, the same data types are inline rather than read from parquet.
-|     Now we have the inputs that can be formatted to be inputs for the ListwiseSFTrainer
-|     Note that the code for this is in the rust section of inference_src in ranker github repository.
+| Inputs to Outputs
 |
-|  train_dataset ──► Qwen2ForCausalLM + LoRA
-|                    + ranker_emb_projector (via forward hook)
-|                    ──► Full Vocab Logits [B, Seq, 151936] ──► SFT Loss
+|   Training:
+|     (user_id & timestamp
+|     & movie_id &rating)    ──► get user_embeddings from TwoTower QueryModel
+|                            ──► get candidate_ids from HardNegativeSampling
+|                            ──► get candidate_scores, user_reprs, cand_reprs
+|                                from RankerModel
+|                            ──► enrich the aggregated query data with user
+|                                watch history and movie features using
+|                                RerankerPromptFormatter
+|                            ──► get encoded inputs from tokenizer
+|                            ──► get candidate scores from QwenRerankerModel
+|            NOTE that the first 4 steps are performed offline in
+|            inference_src/test/rust/test/write_reranker_parquet.rs in
+|            the ranker repository project listed in README.txt
+|            The parquet files that are written from those 4 lines have in them
+|                user_id, movie_id, rating, timestamp, candidate_ids, candidate_scores,
+|               user_embedding, candidate_embeddings
+|               where the movie_id is also in the candidate_ids because it is a positive
+|               used in training and by feeding i to ranker model we also got the movie embedding
+|               needed for it.
+|
+|   Inference:
+|     (user_id & timestamp)  ──► get user_embeddings from TwoTower QueryModel
+|                            ──► get candidate_ids from ANN search on user embeddings
+|                            ──► get candidate_scores, user_reprs, cand_reprs
+|                                from RankerModel
+|                            ──► enrich the aggregated query data with user
+|                                watch history and movie features using
+|                                RerankerPromptFormatter
+|                            ──► get encoded inputs from tokenizer
+|                            ──► get candidate scores from QwenRerankerModel
++-------------------------------------------------------------------------+
 +-------------------------------------------------------------------------+
 | ANALYSIS PHASE
-|   - run post training analysis and iterate on the training phase as needed
-|
+|   - run src/test/python/movie_lens_reranker/plot_training_curves.py and
+|       plot_test_results.py
 +-------------------------------------------------------------------------+
-| POST-TRAINING WRAP & MERGE (OnnxExportableQwenReranker)
-|
-|  • Remove PyTorch forward hook
-|  • Merge LoRA weights into base linear layers: merge_and_unload()
-|  • Fuse token lookup + ranker_emb_projector + Qwen2 + [A..E] slice
+| EXPORT
+|  - run src/test/python/move_lines_reranker/write_exports.py
+|     - removes PyTorch forward hook
+|     - Merges LoRA weights into base linear layers: merge_and_unload()
+|     - Fuses token lookup + ranker_emb_projector + Qwen2 + [A..E] slice
 }                                  ▼  torch.onnx.export() + Quantization
 +-------------------------------------------------------------------------+
 | DEPLOYMENT ARTIFACT (model.onnx in Triton / ONNX Runtime)
 |
 |  Inputs:  input_ids [B, L], attention_mask [B, L], ranker_embs [B, 6, 24]
 |  Output:  candidate_log_probs [B, 5]
+|
+|   copy the exported bin/exports/triton_awq_w4a16 to the ranker model data
+|   folder using copy_export_to_ranker_triton_dir.py
+|   NOTE: requires that the ranker project has been downloaded and is a sibling
+|   directory to this one.
+|       ├── recommender_systems
+|       │        └── // github project source code
+│       ├── ranker
+│       │        └── // github project source code
+│       ├── reranker
+│       │        └── // this project's github source code
+│
+│   The end-to-end inference is in ranker/inference_src.
 +-------------------------------------------------------------------------+
+
+==========================================
+Pre-trained LLM choice:
 
 Hugging Face has Qwen/Qwen2.5-0.5B-Instruct
     - is small SOTA pretrained decoder-only LLM with instruction task training
@@ -47,19 +83,268 @@ Hugging Face has Qwen/Qwen2.5-0.5B-Instruct
    - Context Length: Full 32,768 tokens and generation 8192 tokens
    the rest of the model card: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct
 
+==========================================
+Training API:
+
 HuggingFace trl is chosen
    - robust APIs
    - lots of documentation
    - actively maintained and updated
    - SFTrainer
+       SFTTrainer (via Hugging Face Trainer and accelerate) automatically
+       handles DistributedSampler for training
+       and distributed shard-and-gather for evaluation
+       when the script is launched with torchrun or accelerate launch.
+       SFTTrainer automatically falls back to standard RandomSampler / SequentialSampler
+        when run on a single GPU or CPU.
+
+==========================================
+
+Hyperparameter Optimization (HPO):
 
 Optuna is chosen for HPO:
    - native support by Hugging Face transformers and trl
    - runs locally instead of over gRPC, in-memory database,
    - offers advanced built-in pruners
 
-Quantization and Lora will be used to reduce model size.
-    MODEL CHARACTERISTICS [Base Model (FP32/FP16 Unmodified)]:
+The metric used for early stopping and model selection will be composite_ndcg@k.
+
+====================================================================================================
+
+training loss:
+    is a convex multi-task combination:
+        - L_SFT:
+          the causal language modeling completion-only loss.
+          is auto-regressive Negative Log Loss over of the token completion for the full vocabulary.
+        - L_listwise.
+          Focal-Modulated, Popularity-Stratified Plackett-Luce Listwise Loss.
+          Restricted-vocabulary Top-1 ListNet cross-entropy with Focal Loss hard-example mining
+          and Inverse Propensity Weighting (IPW)
+        - L_KD:
+          Cross-Stage Listwise Knowledge Distillation Loss.
+          Temperature-scaled Kullback-Leibler (KL) divergence from query-standardized
+          Stage-2 (ranker) teacher logits. The teacher is the candidate scores carried
+          into the model from the ranker.  The student is the logits given by the current
+          forward pass of the SFT-ing of the QWEN model.
+     L_total = (1 - alpha_LW - alpha_KD) * L_SFT + alpha_LW * L_listwise + alpha_KD * L_KD
+             = (1 - 0.5 - 0.15) * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
+             = 0.35 * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
+
+
+=========================================================
+Training output data
+   orbax best checkpoint is saved for download and is later exported to different
+      formats. we save only the trained deltas
+      (lora_adapter/ + ranker_projector.safetensors + reranker_config.json + tokenizer + a tiny 32-sample calibration file
+      for SmoothQuant/AWQ)
+      to create a self-contained ~10 MB portable checkpoint that can later be converted
+      to any ONNX quantization format locally
+   train, val, and test history metrics are saved for downloads.
+   pipeline.log is saved for downloads.
+
+==============================================
+Export model format and local serving with consideration for production:
+
+    ONNX supports quantization and works well on CPU, GPU and
+        mobile.
+        - Triton (onnxruntime_onnx C++ backend) or Rust ort gRPC
+        - ONNX Runtime Mobile (ort Rust crate or C++/Swift/Kotlin)
+      - docker compose compatible for local testing
+      - compatible w/ <...> for high quality production serving
+
+     a list of exports
+       - the portable checkpoint created by save_portable_reranker_checkpoint (~12 MB)
+         - stores lora_adapter / (r=16), ranker_projector.safetensors (88 KB),
+           reranker_config.json, tokenizer.json, calibration_inputs.npz
+       - Triton ONNX — FP32 created by quantize_mode="none" (~2GB)
+         - Unquantized OnnxExportableQwenReranker (1/model.onnx)
+       - Triton ONNX — SmoothQuant W8A8 (created with quantize_mode="smoothquant_w8a8") (~ 500MB)
+         - SmoothQuant outlier migration ($\alpha=0.5$) + INT8 dynamic quantization
+       - Triton ONNX — AWQ W4A16 (created with quantize_mode="awq_w4a16") (~ 315MB)
+         - AWQ salient-channel grid search + 4-bit group-128 quantization
+         - is the minimum VRAM and disk footprint
+
+=========================================================
+PromptFormatter
+
+   - Training / Eval: Reads pre-processed rows from Parquet
+     (query_time, history_items, candidate_items, labels, ranked_labels, user_embedding,
+     candidate_embeddings, ranker_embs),
+     optionally subsamples top_k candidates if the Parquet file stored a larger candidate pool
+     (e.g., 20 candidates), and formats them into "prompt", "completion", and "ranker_embs".
+     The storing more candidates than needed and sub-sampling from them helps keep a randomly
+     selected negatives list for training.
+   - Inference: Receives the pre-processed dictionary inline in-memory from
+     RerankerPreprocessor.preprocess_inference_batch(...) and formats "prompt" and "ranker_embs"
+     directly without touching disk.
+
+=========================================================================
+
+Ranker Embeddings:
+
+How the Stage-2 ranker embeddings are handled in the SFT & ONNX reranker:
+ (1) Each prompt contains 1 + K = 21 "<|vision_pad|>" placeholders:
+     slot 0 for the user embedding ({{ user_emb }}), and slots 1..20 at the END
+     of each candidate line ("[A] Title | Genres <|vision_pad|>") so each
+     candidate's placeholder causally attends to the user history, user embedding,
+     and its own full text metadata.
+ (2) Before model.forward (during SFTTrainer dataset tokenization or inference
+     tokenization), the tokenizer maps each "<|vision_pad|>" to a single special
+     token ID (self.emb_token_id = 151654 for Qwen2.5-0.5B).
+ (3) At train time, _init_projector_and_hook instantiates a trainable FP32
+     RankerEmbeddingProjector and attaches it directly to the unwrapped Qwen
+     model (before DDP wrapping so gradients synchronize automatically). It houses:
+       - Interaction encoder: [x_i, u, x_i * u, |x_i - u|, cos(u, x_i)] (97-D)
+         -> fc1(97 -> 256) -> SiLU -> fc2(256 -> 896) -> LayerNorm * (scale / sqrt(896))
+         (scaled to match Qwen's ~0.5 text token embedding L2 norm)
+       - DeepSets collab_head: [h_cand, h_cand - mean(h_cand)] (512 -> 1, zero-centered)
+       - Per-candidate DeepSets LLM readout head:
+         LayerNorm(896) -> llm_fc1(896 -> 256) -> SiLU -> [z_i, z_i - mean(z)]
+         -> llm_score_out(512 -> 1, zero-centered) + zero-centered slot_bias [20]
+ (4) Right before calling model(**model_inputs), compute_loss pops ranker_embs
+     of shape (batch_size, 21, 24) (plus pos_tier and candidate_scores, omitting
+     labels and setting output_hidden_states=True, logits_to_keep=1) and stashes
+     self._current_ranker_embs and self._current_input_ids on the trainer.
+ (5) Intercepting embed_tokens in _inject_ranker_embs_hook:
+     When model(**model_inputs) runs, the first op inside Qwen2 is
+     embed_tokens(input_ids) -> (batch_size, seq_len, 896). PyTorch immediately
+     invokes _inject_ranker_embs_hook before Transformer layer 0 executes:
+       - projects ranker_embs in FP32 -> (batch_size, 21, 896) and casts to model dtype
+       - applies per-query modality dropout (emb_dropout_prob) during training and
+         stashes keep_mask so collab_head uses the exact same dropout mask
+       - locates placeholder positions via mask = (input_ids == 151654) and
+         slot_idx = (mask.cumsum(dim=1) - 1).clamp(0, 20)
+       - scatters projected embeddings into those positions via vectorized
+         torch.gather + torch.where
+       - Transformer layers 0 through 23 then attend jointly over text tokens and
+         injected user/candidate embeddings.
+ (6) Per-candidate readout & fusion (no lm_head):
+     After layer 23, gather_candidate_hidden_states extracts the 20 candidate
+     hidden states at placeholder slots 1..20 -> (batch_size, 20, 896), scores
+     them with the shared DeepSets LLM readout head + slot_bias, and adds the
+     collaborative residual (collab_gate * collab_logits during training warmup/ramp;
+     1.0 * collab_logits during eval and inference), followed by log_softmax ->
+     candidate_log_probs (batch_size, 20).
+ (7) At inference/export time, both embedding injection and per-candidate readout
+     run loop-free inside OnnxExportableQwenReranker.forward (with lm_head dropped
+     completely from the exported ONNX graph).
+
+ [Parquet / Dataset]
+       │
+       ▼ (Contains "ranker_embs": shape [21, 24] = 1 user + 20 candidates)
+[Custom Data Collator] ──(Preserves & collates batch["ranker_embs"], pos_tier, candidate_scores)
+       │
+       ▼
+[compute_loss] ──(Pops ranker_embs, stashes it + input_ids on trainer; calls model with
+       │          output_hidden_states=True, logits_to_keep=1)
+       ▼
+[embed_tokens(input_ids)] ──(Maps token IDs -> [B, seq_len, 896] text vectors)
+       │
+       ▼
+[_inject_ranker_embs_hook]  <══ [RankerEmbeddingProjector: 97-D interaction MLP -> 896 + emb_dropout]
+       │   (Vectorized cumsum/gather/where replaces positions where input_ids == 151654
+       │    with the 21 projected user/candidate embeddings)
+       ▼
+[Transformer Layers 0..23] ──(Joint causal self-attention over text + projected embeddings)
+       │
+       ▼
+[gather_candidate_hidden_states] ──(Gathers final hidden states at candidate slots 1..20 -> [B, 20, 896])
+       │
+       ▼
+[Per-Candidate DeepSets Readout Head + slot_bias]  +  [collab_gate * DeepSets collab_head(ranker_embs)]
+       │
+       ▼
+[log_softmax(dim=-1)] ──> candidate_log_probs [B, 20]  (lm_head unused & omitted in ONNX)
+
+==========================================
+Efficient Training Details
+============================================
+- the pretrained LLM Backbone, Qwen2.5-0.5B-Instruct
+    is a 24 layer, 896-hidden-dim causal backbone built with Grouped Query Attention
+    which reduces the KV-bandwidth and hene model size from 7B to 0.5B.
+    References: Qwen Team, Qwen2.5 Technical Report (arXiv:2412.15115, 2024); Ainslie et al.,
+    GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints
+    (EMNLP 2023)
+- the compact prompt:
+    - the watch history is kept to max_history=10 most recent per user
+    - the candidates per user are kept to 19 hard negatives + the 1 positive
+    - the ranker embedding (representations) are included after the proompt tokenization
+    - max prompt seq length is < 1024 tokens
+- prompt formatting:
+    - an efficient python wheel built from rust code is used - native Rust (PyO3).
+      the same code is used in inference, reducin train/server pre-processing skew.
+- single pass listwise candidate scoring:
+    lm_head: Scores all 20 candidates simultaneously in one prefill pass (use_cache=False)
+    at each candidate's end-of-line <|vision_pad|> token via a shared DeepSets MLP
+    (LayerNorm(896) → Linear(896, 256) → SiLU → [z_i, z_i - mean(z)] → Linear(512, 1)).
+    This avoids 20-step autoregressive decoding (as in RankGPT/LiT5),
+    avoids 20 separate pairwise cross-encoder passes (as in RankT5/MonoT5),
+    and removes Qwen's 896 × 151_936 vocabulary lm_head projection completely from the exported ONNX graph
+    (logits_to_keep=1 during training also skips allocating [B, S, 151936] logits in VRAM).
+    References: Zaheer et al., Deep Sets (NeurIPS 2017); Zhuang et al.,
+    RankT5: Fine-Tuning T5 for Text Ranking with Ranking Losses (SIGIR 2023, arXiv:2210.10634);
+    Wang, Li & Xiao, jina-reranker-v3: Last but Not Late Interaction for Listwise Document
+    Reranking (arXiv:2509.25085, 2025).
+- Fine Tuning and Weight compression:
+    - QLoRA Training + Zero-Overhead LoRA Weight Merging (merge_and_unload):
+        4-bit NormalFloat (NF4) quantized base weights with double quantization
+        and rank-16 LoRA adapters (lora_r=16, lora_alpha=32),
+        keeps training VRAM inside the 14.5 GB T4 GPUs.
+        PeftModel.merge_and_unload() algebraically folds W' = W + (alpha/r)*B*A
+        where B and A are the dimension reduced matrices learned in FT/SFT.
+
+        References: Hu et al., LoRA: Low-Rank Adaptation of Large Language Models
+        (ICLR 2022, arXiv:2106.09685); Dettmers et al.,
+        QLoRA: Efficient Finetuning of Quantized LLMs (NeurIPS 2023, arXiv:2305.14314).
+    - Ranker embeddings projector:
+        a tiny 2-layer RankerEmbeddingProjector
+        (hidden_dim=256) + DeepSets collab_head,
+        and zero-centered slot_bias is pre-folded as a constant FP32 buffer (slot_bias_buf)
+        inside _PerCandidateReadoutHead at export
+
+================================================================
+Efficient inference details
+================================================================
+Quantization:
+    Mixed-Precision FP16 Backbone with Selective FP32 Protection & Cast-Bridge Elimination:
+        Converts the 24-layer backbone to FP16 (keep_io_types=True)
+        while clamping -3.4e38 attention-mask sentinels to -1e4,
+        keeping numerically sensitive subgraphs (RMSNorm/LayerNorm, Softmax,
+        LogSoftmax, RoPE, /projector/, and /candidate_head/) continuously in FP32,
+        deduplicating shared Cast nodes, and stripping
+        621 redundant Cast(FP16) → Cast(FP32) bridges in export.py.
+    W4A16 4-Bit Weight-Only Quantization (MatMulNBitsQuantizer) + Boundary-Layer Exclusion:
+        Quantizes transformer MatMul weights to asymmetric 4-bit integers (block_size=32)
+        over FP16 activations while protecting boundary layers (layers.0, layers.23),
+        /projector/, and /candidate_head/ in FP16/FP32—delivering
+        the 1,887.4 MB → 500.9 MB size reduction and 112.7 → 38.1 ms/q speedup.
+        * In export.py, this export path is named awq_w4a16, conceptually following
+        AWQ's W4A16 weight-only + salient-weight protection paradigm,
+        though the implementation specifically uses ONNX Runtime's group-wise
+        RTN MatMulNBitsQuantizer(bits=4, block_size=32, is_symmetric=False)
+        combined with manual boundary/head layer exclusion rather than
+        AWQ's per-channel activation scaling search.
+        References: Lin et al., AWQ: Activation-aware Weight Quantization for
+        LLM Compression and Acceleration (MLSys 2024 Best Paper Award, arXiv:2306.00978);
+        ONNX Runtime com.microsoft.MatMulNBits / MatMulNBitsQuantizer.
+    SmoothQuant W8A8 (CPU Alternative):
+        For CPU serving (KIND_CPU), export.py implements SmoothQuant channel-wise
+        activation-to-weight scaling (alpha=0.5, bounded scales [0.15, 6.0])
+        folded into Qwen2RMSNorm followed by per-channel dynamic INT8 quantization
+        (reduce_range=True, excluding down_proj, attention MatMul, boundary layers,
+        and heads).
+        Reference: Xiao et al., SmoothQuant: Accurate and Efficient Post-Training Quantization
+        for Large Language Models (ICML 2023, PMLR 202:38087–38099).
+
+Loop-Free Static ONNX Graph & Constant Folding:
+    - for ONNX Runtime / Triton Inference Server, fused graph execution is made by
+        using vectorized cumsum + torch.gather + torch.where without python loops
+        exported to ONNX opset 17 with do_constant_folding=True
+
+========================================================
+Final Qwen-Reranker Model Size:
+
+MODEL CHARACTERISTICS [Base Model (FP32/FP16 Unmodified)]:
       - Total Parameters:     165,960,320
       - Trainable Parameters: 165,960,320
       - Trainable Ratio:      100.00%
@@ -96,28 +381,9 @@ Additional size reduction techniques, these are from the Song Han MIT Lab:
       - the inference latency should be 2.5 - 2 times lower
       - the inference VRAM should be ~60% lower even when keeping ranking_emb_projector and lm_head in FP16
 
-inputs:
-   - the positive train rating history
-   - tower recommendations for each user, timestamp pair
-   - the enriched user and movie embeddings produced by the
-     Graph Ranker
-
-Data Pre-processing:
-    - training:
-      - the inputs are read in from parquet and formatted into a prompt for the LLM
-      - datasets API from HuggingFace wrapping data in an Arrow Table
-    - inference
-      - the online inputs are given and formatted into a prompt, ready
-        to be sent to the LLM over gRPC
-
-    SFTTrainer (via Hugging Face Trainer and accelerate) automatically handles DistributedSampler for training
-    and distributed shard-and-gather for evaluation
-    when the script is launched with torchrun or accelerate launch.
-    SFTTrainer automatically falls back to standard RandomSampler / SequentialSampler
-    when run on a single GPU or CPU.
-
-Training:
-    - CPU and GPU able and data parallel capable
+========================================================
+Distributed Data Processing (DDP):
+     CPU and GPU able and data parallel capable
        - single-process and multi-GPU Distributed Data Parallel (DDP) in SFTTrainer needs:
           - DDP-Safe Parquet Loading & Prompt Formatting
             - when loading parquet dataset, need to use with state.main_process_first():
@@ -150,155 +416,31 @@ Training:
     #MAX_PROMPT_CHARS = 3421 for TOP_K=20 on full train positives dataset
 # the Qwen tokenizer compresses on average 3.5 -4 characters per token.
 # max / 3.6-ish ~ 960 tokens.
-# 21 placeholder tokens for the embeddings.  1 completion token
-editing
-
-Export:
-    - because the listwise SFTing of the pretrained Qwen LLM 
-      doesn't generate text auto-regressively, and instead 
-      executes one forward pass then extracts the log-probabilities 
-      of the TOP_K candidate tokens at final position,
-      no K-V cache is needed.
-      Therefore the entire computation can be fused into a single
-      execution graph and that means we can use a C++ static graph.
-      - ONNX supports quantization and works well on CPU, GPU and 
-        mobile.
-        - Triton (onnxruntime_onnx C++ backend) or Rust ort gRPC
-        - ONNX Runtime Mobile (ort Rust crate or C++/Swift/Kotlin)
-      - docker compose compatible for local testing
-      - compatible w/ <...> for high quality production serving
-    - we want to save the final trained model much in the way that the orbax best
-      checkpoint is saved for the ranker project and can later be exported to different
-      formats.  we also need the file to not be very large because downloading large
-      files from Kaggle can be difficult.
-    - we can save only the trained deltas
-      (lora_adapter/ + ranker_projector.safetensors + reranker_config.json + tokenizer + a tiny 32-sample calibration file
-      for SmoothQuant/AWQ)
-      to create a self-contained ~10 MB portable checkpoint that can later be converted
-      to any ONNX quantization format locally.
-    - here is a list of exports
-       - the portable checkpoint created by save_portable_reranker_checkpoint (~12 MB)
-         - stores lora_adapter / (r=16), ranker_projector.safetensors (88 KB),
-         reranker_config.json, tokenizer.json, calibration_inputs.npz
-       - Merged SafeTensors created by safetensors_dir (~2GB)
-         - Full merged Qwen2.5-0.5B weights + ranker_projector.safetensors
-       - Triton ONNX — FP32 created by quantize_mode="none" (~2GB)
-         - Unquantized OnnxExportableQwenReranker (1/model.onnx)
-       - Triton ONNX — SmoothQuant W8A8 (created with quantize_mode="smoothquant_w8a8") (~ 500MB)
-         - SmoothQuant outlier migration ($\alpha=0.5$) + INT8 dynamic quantization
-       - Triton ONNX — AWQ W4A16 (created with quantize_mode="awq_w4a16") (~ 315MB)
-         - AWQ salient-channel grid search + 4-bit group-128 quantization
-         - is the minimum VRAM and disk footprint
-
-Inference:
-   - the ranker project has the rust end-to-end inference
-     and it will be extended to make calls to this
-     trained model
-   - the model outputs log probabilties.
-      - that means that the same query with different candidates can be made and the results
-        combined for that query.
-        - one can overlap or partition chunks of the candidates if more than top_k=20 are submitted.
-        - to combine the results, it's good to have overlap between the "windows" so that one
-          can calc the their differences in the 2 windows and aveage that then
-          global score(K) = log(P_window) + offset_window
-
-Prompt Formatter:
-   - Training / Eval: Reads pre-processed rows from Parquet
-     (query_time, history_items, candidate_items, labels, ranked_labels, user_embedding,
-     candidate_embeddings, ranker_embs),
-     optionally subsamples top_k candidates if the Parquet file stored a larger candidate pool
-     (e.g., 20 candidates), and formats them into "prompt", "completion", and "ranker_embs".
-     The storing more candidates than needed and sub-sampling from them helps keep a randomly
-     selected negatives list for training.
-   - Inference: Receives the pre-processed dictionary inline in-memory from
-     RerankerPreprocessor.preprocess_inference_batch(...) and formats "prompt" and "ranker_embs"
-     directly without touching disk.
-
-Serving:
-   - local:
-     - docker triton container
-   - production:
-     - docker triton container
-
-
-===============================================================
-Misc details
--------------------
-
-how the ranker embeddings are handled in the SFT model:
- (1) the prompts in the datasets have placeholders "<|vision_pad|>" for each embedding.
- (2) when the prompt is tokenized in step 1 of model.forward
-     self.tokenizer.encode("<|vision_pad|>")
-     maps each occurrence to a single integer token ID (self.emb_token_id = 151654
- (3) at train time, method _init_projector_and_hook creates a trainable nn.Linear(embedding_lnegth, 896)
-     layer (hidden_size = 896 for Qwen2.5-0.5B) and attaches it directly as an attribute
-     on the unwrapped Qwen model.
-     Right before calling model(**inputs), compute_loss pops ranker_embs (batch_size, 6, 24)
-     from inputs (so Qwen2ForCausalLM.forward does not reject an unexpected keyword argument)
-     and stashes self._current_ranker_embs and self._current_input_ids on self.
-     - Intercepting embed_tokens in _inject_ranker_embs_hook:
-        When model(**inputs) runs, the very first operation inside Qwen2 is embed_tokens(input_ids),
-        which outputs output of shape (batch_size, seq_len, 896). ****
-        PyTorch immediately invokes _inject_ranker_embs_hook(module, hook_inputs, output)
-        before the first Transformer layer executes:
-           - projects the ranker embeddings
-           - makes a mask for the embedding placeholder locations
-           - clones the output and overwrites the embedding placeholds with the embeddings
-           - then the Qwen model layers 0 through 24 see them.
-           - in inference, the injection steps are handled in OnnxExportableQwenReranker.forward
-
- [Parquet / Dataset]
-       │
-       ▼ (Contains "ranker_embs": shape [6, 24])
-[Custom Data Collator] ──(Pops & collates into batch["ranker_embs"])
-       │
-       ▼
-[model(**inputs)] ──(Stashes batch["ranker_embs"] on trainer)
-       │
-       ▼
-[embed_tokens(input_ids)] ──(Turns token IDs into [batch, seq_len, 896] float vectors)
-       │
-       ▼
-[Embedding Forward Hook (_inject_ranker_embs_hook)]  <══ [RankerEmbeddingProjector: Linear(24 -> 896)]
-       │   (Finds positions where input_ids == 151654
-       │    and replaces those float vectors with projected ranker embeddings)
-       ▼
-[Transformer Layers 0..23] ──(Attends over text + projected user/candidate embeddings together!)
-       │
-       ▼
-[lm_head / Candidate Head] ──(Scores candidates A..T at pred_pos)
 
 ===========================================================================
 
 hyper-parameters tuning:
 
-lora_update_norm_early / _mid / _late,
-    Mean Frobenius norm of effective adapter updates ∥(a/r)B*A||_F
-    across layers 0..7, 8..15, 16..23.
-    - tune parameters weight_decay, lora_dropout, learning_rate, lora_alpha to
-      to affect these characteristics:
-        - overfitting of adapter is seen as:
-           monotonically growing while eval_loss rises
-        - learning rate is too low or lora_alpha too weak if see:
-          ~ 0.0 in late layers (16..23)
-lora_effective_rank_ratio,
-    Mean effective rank (∥ΔW∥^2_F) /((∥ΔW∥^2_2)*r) ∈(0,1] of
-    ΔW=BA (computed cheaply on the tiny r×r matrix B^⊤*B⋅A*A^⊤),
-    - tune parameters lora_r to affect following characteristics:
-       - if saturaed near 1.0 increase lora_r
-       - if low and over-fitting decrease lora_r
-       - close to 1.0 across layers while trainval curves plateau
-         indicates a bottlenck (all r directions are saturated)
-       - close to 1/r while overfitting indicates that
-         there is excess rank memorizing noise
+    .. in progress...
 
-L2 norm of RankerEmbeddingProjector.weight
-    (24 -> 896) and its gradient vs. token embedding scale.
-    - tune parameters projector_lr or learning_rate to affect the following characteristics:
-    - if see  projector_grad_norm ≈0 or projector_weight_norm unchanged
-      this indicates the LLM is ignoring Stage-2 ranker  graph embeddings.
-    - if see exploding norm this indicates that the  projector layer is
-      overpowering text tokens
+    Mean Frobenius norm of effective adapter updates ∥(a/r)B*A||_F
+            across layers 0..7, 8..15, 16..23.
+            - tune parameters weight_decay, lora_dropout, learning_rate, lora_alpha to
+                to affect these characteristics:
+            - overfitting of adapter is seen as:
+                monotonically growing while eval_loss rises
+            - learning rate is too low or lora_alpha too weak if see:
+                ~ 0.0 in late layers (16..23)
+            lora_effective_rank_ratio,
+            Mean effective rank (∥ΔW∥^2_F) /((∥ΔW∥^2_2)*r) ∈(0,1] of
+            ΔW=BA (computed cheaply on the tiny r×r matrix B^⊤*B⋅A*A^⊤),
+            - tune parameters lora_r to affect following characteristics:
+               - if saturaed near 1.0 increase lora_r
+               - if low and over-fitting decrease lora_r
+               - close to 1.0 across layers while trainval curves plateau
+                 indicates a bottlenck (all r directions are saturated)
+               - close to 1/r while overfitting indicates that
+                 there is excess rank memorizing noise
 
 Mean Shannon entropy
     is -∑k=1K(p_k * log(p_k)) and std of the K=20 candidate logits at pred_pos
@@ -314,97 +456,97 @@ individual unweighted components of compute_loss before alpha blending
       or plateaus while the others drop.
 
 =================================================================================
-
 The bit representations in the exported models:
+
 (1) Base Model (Qwen/Qwen2.5-0.5B-Instruct)
-    - Stored on Hugging Face Hub in bfloat16 (2 bytes/param, ~988 MB across 24 layers).
-    - PipelineRunner selects the working floating-point dtype (self.DTYPE):
-        - CUDA: self.DTYPE = torch.float16 (2 bytes/param)
-        - CPU: self.DTYPE = torch.float32 (4 bytes/param)
-    self.DTYPE sets the unquantized floating-point precision for token embeddings
-    (embed_tokens), RMSNorm weights (input_layernorm, post_attention_layernorm, norm),
-     RoPE buffers, and QKV biases.
+- Stored on Hugging Face Hub in bfloat16 (2 bytes/param, ~988 MB across 24 layers).
+- PipelineRunner selects the working floating-point dtype (self.DTYPE):
+  - CUDA (CC >= 8.0, e.g. Ampere/Hopper): self.DTYPE = torch.bfloat16 (2 bytes/param)
+  - CUDA (CC < 8.0, e.g. Kaggle Tesla T4, CC 7.5): self.DTYPE = torch.float16 (2 bytes/param)
+  - CPU: self.DTYPE = torch.float32 (4 bytes/param)
+  self.DTYPE sets the unquantized floating-point precision for token embeddings
+  (embed_tokens), RMSNorm weights (input_layernorm, post_attention_layernorm, norm),
+  RoPE buffers, and QKV biases during training.
 
 (2) Base Linear Quantization During Training (BitsAndBytesConfig, GPU Only)
-    - On GPU (USE_CUDA=True), BitsAndBytesConfig quantizes the frozen base transformer
-       linear layers (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj)
-       into 4-bit NormalFloat (nf4, 0.5 bytes/param) with double quantization and
-       float16 compute (bnb_4bit_compute_dtype=self.DTYPE).
-    - On CPU, bnb_config is None and base linears remain in FP32.
+- On GPU (USE_CUDA=True), BitsAndBytesConfig quantizes the frozen base transformer
+  linear layers (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj)
+  into 4-bit NormalFloat (nf4, 0.5 bytes/param) with double quantization and
+  compute dtype matching self.DTYPE (float16 on T4, bfloat16 on CC >= 8.0).
+- On CPU, bnb_config is None and base linears remain in FP32.
 
-(3) Trainable LoRA Adapters + Stage-2 Projector (ListwiseSFTTrainer)
-    - PEFT initializes the trainable lora_A and lora_B adapter matrices in FP32 (4 bytes/param).
-    - ListwiseSFTTrainer initializes RankerEmbeddingProjector (24 -> 896) in FP32 (4 bytes/param)
-        and casts its projected output to output.dtype (FP16 on GPU, FP32 on CPU)
-        inside the embedding forward hook.
+(3) Trainable LoRA Adapters + Unified Projector/Readout Module (ListwiseSFTTrainer)
+- PEFT initializes the trainable lora_A and lora_B adapter matrices (~8.80M params
+  at lora_r=16 across 7 modules x 24 layers) in FP32 (4 bytes/param). When not
+  training in bf16, ListwiseSFTTrainer ensures all trainable parameters are FP32
+  so FP16 GradScaler unscaling stays stable on T4.
+- ListwiseSFTTrainer initializes RankerEmbeddingProjector (~490K params, ~2.0 MB)
+  in FP32 (4 bytes/param), containing:
+    - Stage-2 interaction encoder: fc1 (97 -> 256) -> SiLU -> fc2 (256 -> 896)
+      -> LayerNorm * (scale / sqrt(896))
+    - DeepSets collab_head: Linear(512 -> 1, bias=False)
+    - Per-candidate DeepSets LLM readout head: llm_norm (896) -> llm_fc1 (896 -> 256)
+      -> SiLU -> llm_score_out (512 -> 1, bias=False)
+    - Learnable slot_bias: Parameter([20])
+- Inside _inject_ranker_embs_hook, the projector executes strictly in FP32
+  (autocast disabled) and casts the projected [B, 21, 896] embeddings to
+  output.dtype (FP16/BF16 on GPU, FP32 on CPU). The per-candidate readout head,
+  collab_head, and slot_bias also execute strictly in FP32.
 
-(4) Portable Checkpoint Save (~6–17 MB depending on lora_r, ~11.5 MB at r=16)
-    - Omits the frozen 494M base parameters and records "base_model_id":
-        "Qwen/Qwen2.5-0.5B-Instruct" in reranker_config.json.
-    - Saves both lora_adapter/adapter_model.safetensors (trained A and B matrices)
-        and ranker_projector.safetensors (weight [896, 24] and bias [896])
-         in uncompressed FP32 (4 bytes/param).
+(4) Portable Checkpoint Save (~37 MB in FP32 at lora_r=16)
+- Omits the frozen base parameters and records "base_model_id":
+  "Qwen/Qwen2.5-0.5B-Instruct" and "readout_mode": "per_candidate" in
+  reranker_config.json.
+- Saves adapter_model.safetensors (trained LoRA A/B matrices, ~35 MB in FP32 at r=16)
+  and ranker_projector.safetensors (all RankerEmbeddingProjector weights/biases/scale/
+  slot_bias, ~2.0 MB in FP32) directly in the checkpoint directory alongside the
+  tokenizer files, training_hyperparameters.json, and v2.1.0 prompt YAMLs.
 
-(5) Pre-Export Merge & Structural Pruning (FP32 ONNX Export)
-    - Clean FP32 Merge:
-        Reloads the base model in unquantized FP32 (bypassing 4-bit nf4) so merging
-        Δ𝑊 = (𝛼/𝑟) * 𝐵 * 𝐴 into the 7 linear layers per block introduces
-        zero NF4 dequantization error.
-    - Vocabulary Head Pruning (lm_head only):
-        Keeps the full 151,936-token input embedding table (/embed_tokens/Gather)
-        intact for text/OOV tokenization, but slices the output lm_head from [896, 151936] (~544 MB)
-        down to the 20 candidate label tokens (A–T) in /candidate_head/MatMul ([896, 20], 71 KB in FP32).
-    - FP32 ONNX (triton_fp32):
-        All weights and activations across the graph remain in 4-byte FP32.
+(5) Pre-Export Merge & lm_head Removal (FP32 ONNX Export)
+- Clean FP32 Merge:
+  Reloads the base model in unquantized FP32 on CPU (attn_implementation="eager",
+  bypassing 4-bit NF4) and folds ΔW = (alpha/r) * B * A via merge_and_unload(),
+  introducing zero NF4 dequantization error.
+- lm_head Removal (Per-Candidate Readout):
+  Keeps the 151,936-token input embedding table (/backbone/embed_tokens/Gather)
+  intact for text tokenization, but wraps only qwen_model.model and drops the
+  unused lm_head output projection completely. In its place, /candidate_head/
+  (_PerCandidateReadoutHead) scores the 20 gathered <|vision_pad|> hidden states
+  [B, 20, 896] with zero-centered slot_bias pre-folded as a static FP32 buffer.
+- FP32 ONNX (triton_fp32, ~1,887 MB for 24 layers):
+  All weights and activations across the graph remain in 4-byte FP32.
 
 (6) Quantized Exports (SmoothQuant W8A8 & AWQ W4A16)
-    - Layers Reduced in Byte Representation:
-        nly the 7 constant-weight linear MatMul ops per transformer layer
-        (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj = 168 matrices across 24 layers)
-        are quantized:
-        - SmoothQuant W8A8 (triton_smoothquant_w8a8):
-            Smooths activation outliers into weights in FP32, then quantizes
-            the 7 linear weight matrices per layer to signed 8-bit integers
-            (INT8, 1 byte/param) paired with dynamic 8-bit activation quantization.
-        - AWQ W4A16 (triton_awq_w4a16):
-            Scales salient weight channels in FP32, then packs the 7 linear weight matrices
-            per layer into 4-bit blocks (UINT4, 0.5 bytes/param, block_size=128)
-            while keeping runtime activations in floating point (FP32 on CPU, FP16/FP32 on GPU).
-    - Layers Explicitly Kept in FP32 (4 Bytes) in Both Quantized Models:
-        - Stage-2 Ranker Projector (/projector/MatMul, /projector/Add):
-            Excluded via nodes_to_exclude to preserve full precision on the
-            24-dim ranker embeddings.
-        - Candidate Classification Head (/candidate_head/MatMul):
-            Excluded via nodes_to_exclude so the 20 candidate scores (A–T) are projected in exact FP32.
-        - Input Token Embeddings (/embed_tokens/Gather):
-            Full 151,936-row lookup table kept in FP32.
-        - Attention Score MatMuls (QK^T & Attn @ V):
-            Dynamic activation-by-activation MatMul ops inside self_attn have no constant
-            weight tensor B and remain in floating point.
-        - Norms, RoPE, SiLU, Biases, and /LogSoftmax:
-            All elementwise ops, RMSNorms, rotary embeddings, linear biases,
-            and the final /LogSoftmax remain in FP32.
-
-====================================================================================================
-
-training loss:
-    is a convex multi-task combination:
-        - L_SFT:
-          the causal language modeling completion-only loss.
-          is auto-regressive Negative Log Loss over of the token completion for the full vocabulary.
-        - L_listwise.
-          Focal-Modulated, Popularity-Stratified Plackett-Luce Listwise Loss.
-          Restricted-vocabulary Top-1 ListNet cross-entropy with Focal Loss hard-example mining
-          and Inverse Propensity Weighting (IPW)
-        - L_KD:
-          Cross-Stage Listwise Knowledge Distillation Loss.
-          Temperature-scaled Kullback-Leibler (KL) divergence from query-standardized
-          Stage-2 (ranker) teacher logits. The teacher is the candidate scores carried
-          into the model from the ranker.  The student is the logits given by the current
-          forward pass of the SFT-ing of the QWEN model.
-     L_total = (1 - alpha_LW - alpha_KD) * L_SFT + alpha_LW * L_listwise + alpha_KD * L_KD
-             = (1 - 0.5 - 0.15) * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
-             = 0.35 * L_SFT + 0.5 * L_listwise + 0.15 * L_KD
-
-====================================================================================================
-... in progress
+- Common Exclusions (Never Low-Bit Quantized in Either Export):
+  - Boundary transformer layers (layers.0/ and layers.23/)
+  - Stage-2 projector & collab head (/projector/*)
+  - Per-candidate LLM readout head (/candidate_head/*)
+- SmoothQuant W8A8 (triton_smoothquant_w8a8, CPU target):
+  - Collects per-channel max(|X|) on q_proj and gate_proj over real calibration
+    prompts + ranker_embs, computes bounded SmoothQuant scales (alpha=0.5,
+    clamped to [0.15, 6.0]), and folds them across input_layernorm -> [q,k,v]_proj
+    and post_attention_layernorm -> [gate,up]_proj in FP32.
+  - Quantizes the 6 non-down_proj constant-weight linear MatMuls in middle layers
+    1..22 (q, k, v, o, gate, up = 132 matrices) to per-channel signed INT8
+    (QInt8, reduce_range=True, MatMulConstBOnly=True) with dynamic per-token
+    activation quantization.
+  - Everything else stays in FP32 (4 bytes): embed_tokens, boundary layers 0 & 23,
+    all down_proj layers, dynamic self_attn MatMuls (QK^T & Attn @ V), RMSNorms,
+    RoPE, SiLU, biases, /projector/, /candidate_head/, and /LogSoftmax.
+- AWQ W4A16 (triton_awq_w4a16, GPU target, ~501 MB for 24 layers):
+  - Step 1 (Mixed-Precision FP16 Backbone Conversion):
+    Clamps extreme negative FP32 attention-mask constants (< -1e10) to -1e4,
+    converts the backbone to FP16 (2 bytes/param) with keep_io_types=True,
+    deduplicates shared Cast nodes, and removes redundant FP16 -> FP32 cast
+    bridges inside protected subgraphs.
+    - Moved to FP16: embed_tokens (~272 MB), boundary layers 0 & 23 (~56 MB),
+      attention QK^T & Attn @ V, SiLU, and linear biases.
+    - Kept continuously in FP32: graph I/O (ranker_embs, candidate_log_probs),
+      /projector/, /candidate_head/, RMSNorm/LayerNorm ops (Pow, ReduceMean,
+      Sqrt, LayerNormalization), RoPE (rotary), Softmax, LogSoftmax, and the
+      Add nodes feeding Softmax/LogSoftmax.
+  - Step 2 (4-Bit Weight-Only Packing):
+    Packs the 7 constant-weight linear MatMuls in middle layers 1..22
+    (q, k, v, o, gate, up, down = 154 matrices) into asymmetric 4-bit
+    MatMulNBits blocks (bits=4, block_size=32, is_symmetric=False) paired with
+    FP16 runtime activations (true W4A16).

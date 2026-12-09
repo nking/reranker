@@ -1,0 +1,15 @@
+{
+    "latest_train_step": 7,
+    "latest_train_value": 0.00641,
+    "latest_train_smoothed": 0.00548497344,
+    "latest_val_step": null,
+    "latest_val_value": null,
+    "latest_val_smoothed": null,
+    "latest_test_step": null,
+    "latest_test_value": null,
+    "latest_test_smoothed": null,
+    "latest_test_natural_step": null,
+    "latest_test_natural_value": null,
+    "random_metric": null,
+    "ceiling": null
+}

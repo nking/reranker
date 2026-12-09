@@ -1,0 +1,373 @@
+{
+  "analysis_metadata": {
+    "analysis_type": "Stage1Stage2Stage3",
+    "evaluated_slates": [
+      {
+        "k": 100,
+        "n_users": 5096,
+        "tag": "retrieval_ann_100"
+      },
+      {
+        "k": 20,
+        "n_users": 5096,
+        "tag": "retrieval_ann_20"
+      },
+      {
+        "k": 20,
+        "n_users": 5096,
+        "tag": "ranker_20"
+      },
+      {
+        "k": 5,
+        "n_users": 250,
+        "tag": "retrieval_ann_5"
+      },
+      {
+        "k": 5,
+        "n_users": 250,
+        "tag": "ranker_5"
+      },
+      {
+        "k": 5,
+        "n_users": 250,
+        "tag": "reranker_5"
+      }
+    ],
+    "n_users_reranked_eval": 250,
+    "n_users_total": 5096,
+    "num_candidates": 100,
+    "query_version_num": 1,
+    "ranker_top_k": 20,
+    "ranker_version_num": 3,
+    "reranker_active_rate": 1.0,
+    "reranker_quantize_mode": "smoothquant_w8a8",
+    "reranker_top_k": 5,
+    "reranker_version_num": 1
+  },
+  "cold_start_movies": {
+    "ranker_20_cold_start_movies": [
+      "STRONG RECALL LIFT: Global Recall@20 (4.2%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (1.85%) heavily outperforms the random expected precision (0.22%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.07), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 5.0%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 4.0%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 5.44% vs Tier 2: 2.78%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 3.10%) compared to long-tail/niche items (Tier 2 NDCG: 0.47%)."
+    ],
+    "ranker_5_cold_start_movies": [
+      "STRONG RECALL LIFT: Global Recall@5 (2.4%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (2.80%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.07), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 5.4%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 2.6%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 8.19% vs Tier 2: 3.32%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 3.31%) compared to long-tail/niche items (Tier 2 NDCG: 0.00%)."
+    ],
+    "reranker_5_cold_start_movies": [
+      "STRONG RECALL LIFT: Global Recall@5 (3.6%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (4.67%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.11), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 5.4%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 2.5%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 10.39% vs Tier 2: 3.32%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 5.31%) compared to long-tail/niche items (Tier 2 NDCG: 0.44%)."
+    ],
+    "retrieval_ann_100_cold_start_movies": [
+      "STRONG RECALL LIFT: Global Recall@100 (8.7%) heavily outperforms the random expected baseline (2.3%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@100 (0.75%) heavily outperforms the random expected precision (0.22%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@100 is heavily degraded (0.04), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 9.9%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 7.9%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 5.04% vs Tier 2: 2.93%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "BALANCED ITEM TIER RANKING: NDCG performance remains consistent across movie tiers (Head Tier 0: 2.48%, Tail Tier 2: 1.84%), indicating stable retrieval across popular and long-tail catalogs."
+    ],
+    "retrieval_ann_20_cold_start_movies": [
+      "STRONG RECALL LIFT: Global Recall@20 (2.4%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (1.07%) heavily outperforms the random expected precision (0.22%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.04), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 2.5%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 2.3%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 2.78% vs Tier 2: 1.24%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "BALANCED ITEM TIER RANKING: NDCG performance remains consistent across movie tiers (Head Tier 0: 1.12%, Tail Tier 2: 0.86%), indicating stable retrieval across popular and long-tail catalogs."
+    ]
+  },
+  "cold_start_users": {
+    "ranker_20_cold_start_users": [
+      "STRONG RECALL LIFT: Global Recall@20 (3.4%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (3.02%) heavily outperforms the random expected precision (0.39%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.13), indicating users must scroll significantly to find the first relevant item.",
+      "EXCELLENT HISTORY UTILIZATION: Power users (Tier 0 Recall: 4.1%) perform massively better than light users (Tier 2 Recall: 0.0%). The model successfully translates rich interaction histories into highly relevant slates.",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 6.15% vs Tier 2: 0.00%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.43%) compared to long-tail/niche items (Tier 2 NDCG: 0.10%)."
+    ],
+    "ranker_5_cold_start_users": [
+      "STRONG RECALL LIFT: Global Recall@5 (1.2%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (4.43%) heavily outperforms the random expected precision (0.39%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.11), indicating users must scroll significantly to find the first relevant item.",
+      "EXCELLENT HISTORY UTILIZATION: Power users (Tier 0 Recall: 1.5%) perform massively better than light users (Tier 2 Recall: 0.0%). The model successfully translates rich interaction histories into highly relevant slates.",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 7.91% vs Tier 2: 0.00%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.96%) compared to long-tail/niche items (Tier 2 NDCG: 0.00%)."
+    ],
+    "reranker_5_cold_start_users": [
+      "STRONG RECALL LIFT: Global Recall@5 (1.2%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (4.43%) heavily outperforms the random expected precision (0.39%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.11), indicating users must scroll significantly to find the first relevant item.",
+      "EXCELLENT HISTORY UTILIZATION: Power users (Tier 0 Recall: 1.5%) perform massively better than light users (Tier 2 Recall: 0.0%). The model successfully translates rich interaction histories into highly relevant slates.",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 7.91% vs Tier 2: 0.00%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.96%) compared to long-tail/niche items (Tier 2 NDCG: 0.00%)."
+    ],
+    "retrieval_ann_100_cold_start_users": [
+      "STRONG RECALL LIFT: Global Recall@100 (9.0%) heavily outperforms the random expected baseline (2.6%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@100 (1.51%) heavily outperforms the random expected precision (0.39%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@100 is heavily degraded (0.07), indicating users must scroll significantly to find the first relevant item.",
+      "MODERATE HISTORY UTILIZATION: Power users (Tier 0: 10.3%) see better recall than light users (Tier 2: 7.1%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 6.63% vs Tier 2: 2.24%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.00%) compared to long-tail/niche items (Tier 2 NDCG: 0.83%)."
+    ],
+    "retrieval_ann_20_cold_start_users": [
+      "STRONG RECALL LIFT: Global Recall@20 (2.5%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (2.13%) heavily outperforms the random expected precision (0.39%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.06), indicating users must scroll significantly to find the first relevant item.",
+      "EXCELLENT HISTORY UTILIZATION: Power users (Tier 0 Recall: 2.8%) perform massively better than light users (Tier 2 Recall: 1.4%). The model successfully translates rich interaction histories into highly relevant slates.",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 3.49% vs Tier 2: 0.61%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 1.70%) compared to long-tail/niche items (Tier 2 NDCG: 0.04%)."
+    ]
+  },
+  "contextual_hubness": [
+    "HEALTHY EXPRESSIVITY (ranker_contextual_k_20): Mean contextual similarity is 0.68. GATv2 layers preserve geometric breadth between users and candidates."
+  ],
+  "coverage_and_gini": {
+    "ranker_20": [
+      "HEALTHY EXPOSURE BALANCE at_20 (ranker_20): Gini is 0.84 (Effective Catalog: 835 items, Normalized Entropy: 0.814). The model successfully balances mainstream relevance with catalog exploration.",
+      "MODERATE TAIL at_20 (ranker_20): The bottom 80% captures 8.6% of traffic.",
+      "DIVERSE HEAD at_20 (ranker_20): The top 10% consume 70.3% of slots, leaving plenty of room for the torso/tail.",
+      "POWER USER DIVERSIFICATION at_20 (ranker_20): Power users (Tier 0 Equalized Gini: 0.837) exhibit lower catalog concentration than light users (Tier 2 Equalized Gini: 0.871), leveraging rich interaction histories to explore broader inventory."
+    ],
+    "ranker_5": [
+      "SEVERE POPULARITY CONCENTRATION at_5 (ranker_5): Gini is 0.92 (Effective Catalog: 367 items, Normalized Entropy: 0.715). The model is acting as a popularity echo chamber, collapsing onto blockbuster items.",
+      "DEAD TAIL at_5 (ranker_5): The bottom 80% of the catalog receives only 0.0% of recommendations. Niche items are effectively invisible.",
+      "HEAD HEAVY at_5 (ranker_5): The top 10% of items consume 91.6% of all recommendation slots.",
+      "UNIFORM COHORT CONCENTRATION at_5 (ranker_5): Power (Tier 0: 0.963) and Light (Tier 2: 0.969) users experience roughly the same level of catalog concentration."
+    ],
+    "reranker_5": [
+      "SEVERE POPULARITY CONCENTRATION at_5 (reranker_5): Gini is 0.92 (Effective Catalog: 407 items, Normalized Entropy: 0.727). The model is acting as a popularity echo chamber, collapsing onto blockbuster items.",
+      "DEAD TAIL at_5 (reranker_5): The bottom 80% of the catalog receives only 0.0% of recommendations. Niche items are effectively invisible.",
+      "HEAD HEAVY at_5 (reranker_5): The top 10% of items consume 87.3% of all recommendation slots.",
+      "UNIFORM COHORT CONCENTRATION at_5 (reranker_5): Power (Tier 0: 0.962) and Light (Tier 2: 0.969) users experience roughly the same level of catalog concentration."
+    ],
+    "retrieval_ann_100": [
+      "HEALTHY EXPOSURE BALANCE at_100 (retrieval_ann_100): Gini is 0.69 (Effective Catalog: 1605 items, Normalized Entropy: 0.893). The model successfully balances mainstream relevance with catalog exploration.",
+      "STRONG TAIL at_100 (retrieval_ann_100): The bottom 80% captures 31.0% of traffic, indicating excellent long-tail surfacing capability.",
+      "DIVERSE HEAD at_100 (retrieval_ann_100): The top 10% consume 44.0% of slots, leaving plenty of room for the torso/tail.",
+      "UNIFORM COHORT CONCENTRATION at_100 (retrieval_ann_100): Power (Tier 0: 0.702) and Light (Tier 2: 0.708) users experience roughly the same level of catalog concentration."
+    ],
+    "retrieval_ann_20": [
+      "HEALTHY EXPOSURE BALANCE at_20 (retrieval_ann_20): Gini is 0.83 (Effective Catalog: 886 items, Normalized Entropy: 0.821). The model successfully balances mainstream relevance with catalog exploration.",
+      "MODERATE TAIL at_20 (retrieval_ann_20): The bottom 80% captures 9.6% of traffic.",
+      "DIVERSE HEAD at_20 (retrieval_ann_20): The top 10% consume 66.7% of slots, leaving plenty of room for the torso/tail.",
+      "UNIFORM COHORT CONCENTRATION at_20 (retrieval_ann_20): Power (Tier 0: 0.841) and Light (Tier 2: 0.846) users experience roughly the same level of catalog concentration."
+    ],
+    "retrieval_ann_5": [
+      "SEVERE POPULARITY CONCENTRATION at_5 (retrieval_ann_5): Gini is 0.91 (Effective Catalog: 421 items, Normalized Entropy: 0.731). The model is acting as a popularity echo chamber, collapsing onto blockbuster items.",
+      "DEAD TAIL at_5 (retrieval_ann_5): The bottom 80% of the catalog receives only 0.0% of recommendations. Niche items are effectively invisible.",
+      "HEAD HEAVY at_5 (retrieval_ann_5): The top 10% of items consume 88.7% of all recommendation slots.",
+      "UNIFORM COHORT CONCENTRATION at_5 (retrieval_ann_5): Power (Tier 0: 0.959) and Light (Tier 2: 0.961) users experience roughly the same level of catalog concentration."
+    ]
+  },
+  "cross_metric_analysis": [
+    "FUNNEL RETENTION: Shrinking the Stage-1 candidate pool from 100 to 20 retains 29.1% of the recall (Recall drops from 10.75% to 3.12%).",
+    "STAGE-2 SURFACING SPEED LIFT: Ranker improved MRR@20 by 97.4% (0.0478 -> 0.0943).",
+    "STAGE-2 RANKER LIFT: Ranker improved NDCG@20 by 94.5% over pure retrieval (0.0234 -> 0.0456).",
+    "STAGE-2 SUCCESSFUL FILTERING: Ranker filtered out 75.2% of Retriever's items, delivering +94.5% NDCG lift.",
+    "RANKER DIAGNOSIS (ORGANIC BIAS): High popularity bias (Gini: 0.84), not driven by geometric hubness (r=0.03).",
+    "STAGE-3 RERANKER LIFT: Qwen2.5 improved NDCG@5 by +59.8% (0.0414 -> 0.0662) and MRR@5 by +59.9% (0.0895 -> 0.1431) over Stage-2.",
+    "STAGE-3 EFFECTIVE RE-ORDERING: Reranker replaced 46.2% of Stage-2 Top-5 items and produced +59.8% NDCG lift.",
+    "STAGE-3 QUERY-LEVEL NET WIN RATE (Reranked-Only Cohort): +7.2% vs Stage-2@5.",
+    "STAGE-3 ITEM COLD-START LIFT (@5): Reranker shifted cold-start movie NDCG@5 by +70.9% (0.0331 -> 0.0566) using semantic title/genre context.",
+    "MODERATE ITEM COLD-START DROP (RETRIEVER): OOV=0 phantom items retain 81.0% of warm Recall@100 (8.71% vs 10.75%).",
+    "ITEM COLD-START RANKER LIFT: Stage-2 Ranker improves cold-start movie NDCG@20 by 85.4% over pure retrieval.",
+    "STRONG DEMOGRAPHIC COLD-START (USER RETRIEVER): OOV=0 user demographics retain 83.5% of warm Recall@100 (8.97% vs 10.75%, 3.5x random).",
+    "ZERO-HISTORY GRAPH RANKER LIFT: Stage-2 Ranker improves empty-history cold-start user NDCG@20 by 64.9% over ANN.",
+    "COLD-START BOTTLENECK (ITEM SIDE): Ranker NDCG@20 retention is lower for Cold-Start Movies (74.6%) than Users (93.5%)."
+  ],
+  "data_shifts": [
+    "HIGH MOVIE TIER DRIFT WARNING: Significant item popularity shift between Train and Test splits (Train-Test EMD: 0.0671). Evaluation may be biased.",
+    "USER TIER STABILITY EXCELLENT: Activity profile distribution remains consistent across splits (Train-Test EMD: 0.0108).",
+    "EXPECTED INTERACTION POPULARITY BIAS: Catalog vs. Train EMD is 0.4595. Training interactions heavily concentrate on popular head (Tier 0) items relative to catalog availability.",
+    "P(X) [Marginal Item Exposure] HIGH DRIFT WARNING: Significant shift between Train and Test splits (Train-Test EMD: 0.0809).",
+    "P(Y=1|X) [Conditional Hit-Rate Profile] STABILITY EXCELLENT: Distribution remains consistent across splits (Train-Test EMD: 0.0115).",
+    "P(Y=1) [Global Positive Rating Rate] HIGH DRIFT WARNING: Significant shift between Train and Test splits (Train-Test AbsDiff: 0.0761).",
+    "P(X|Y=1) [Positive Item Tier Distribution] HIGH DRIFT WARNING: Significant shift between Train and Test splits (Train-Test EMD: 0.0671).",
+    "Covariate shift detected between Train and Test splits."
+  ],
+  "diversity_metrics": {
+    "ranker_20": [
+      "HIGH PERSONALIZATION (ranker_20): Global Inter-list Diversity is 98.21%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (ranker_20): Mean Jaccard overlap (1.79%) is 6.9x random chance (0.26%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (ranker_20): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (ranker_20): Model ILD (0.4492) retains 46.3% of random catalog diversity (0.9697), indicating coherent cluster targeting around user preferences."
+    ],
+    "ranker_5": [
+      "HIGH PERSONALIZATION (ranker_5): Global Inter-list Diversity is 99.18%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (ranker_5): Mean Jaccard overlap (0.82%) is 12.7x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (ranker_5): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (ranker_5): Model ILD (0.4488) retains 46.9% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ],
+    "reranker_5": [
+      "HIGH PERSONALIZATION (reranker_5): Global Inter-list Diversity is 99.26%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (reranker_5): Mean Jaccard overlap (0.74%) is 11.4x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "HIGH BREADTH (reranker_5): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (reranker_5): Model ILD (0.4482) retains 46.8% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ],
+    "retrieval_ann_100": [
+      "HIGH PERSONALIZATION (retrieval_ann_100): Global Inter-list Diversity is 95.46%. The model successfully delivers highly unique slates customized to individual users.",
+      "[HYPER-PERSONALIZED SLATES] (retrieval_ann_100): Mean Jaccard overlap (4.54%) aligns closely with random chance (1.30%, 3.5x). Candidate slates are highly individualized across users.",
+      "HIGH BREADTH (retrieval_ann_100): Intra-list Diversity is high (0.48), indicating slates feature a wide variety of semantic genres/topics.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_100): Model ILD (0.4758) retains 49.1% of random catalog diversity (0.9685), indicating coherent cluster targeting around user preferences."
+    ],
+    "retrieval_ann_20": [
+      "HIGH PERSONALIZATION (retrieval_ann_20): Global Inter-list Diversity is 98.29%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (retrieval_ann_20): Mean Jaccard overlap (1.71%) is 6.6x random chance (0.26%). Slates share core popular hubs while retaining user-specific targeting.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_20): Model ILD (0.3207) retains 33.1% of random catalog diversity (0.9697), indicating coherent cluster targeting around user preferences."
+    ],
+    "retrieval_ann_5": [
+      "HIGH PERSONALIZATION (retrieval_ann_5): Global Inter-list Diversity is 99.37%. The model successfully delivers highly unique slates customized to individual users.",
+      "[MODERATE PERSONALIZATION VS RANDOM] (retrieval_ann_5): Mean Jaccard overlap (0.63%) is 9.8x random chance (0.06%). Slates share core popular hubs while retaining user-specific targeting.",
+      "[FOCUSED CANDIDATE POOL] (retrieval_ann_5): Model ILD (0.2191) retains 22.9% of random catalog diversity (0.9578), indicating coherent cluster targeting around user preferences."
+    ]
+  },
+  "embedding_hubness": {
+    "ranker_20": [
+      "MODERATE HUBNESS (ranker_20): The retrieval distribution is moderately right-skewed (Skewness: 3.3). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.50)."
+    ],
+    "ranker_5": [
+      "MODERATE HUBNESS (ranker_5): The retrieval distribution is moderately right-skewed (Skewness: 5.8). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.29)."
+    ],
+    "reranker_5": [
+      "MODERATE HUBNESS (reranker_5): The retrieval distribution is moderately right-skewed (Skewness: 6.0). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.33)."
+    ],
+    "retrieval_ann_100": [
+      "HEALTHY LATENT SPACE (retrieval_ann_100): Skewness is low (1.8), indicating recommendation volume is naturally distributed without geometric black holes."
+    ],
+    "retrieval_ann_20": [
+      "MODERATE HUBNESS (retrieval_ann_20): The retrieval distribution is moderately right-skewed (Skewness: 3.1). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.53)."
+    ],
+    "retrieval_ann_5": [
+      "MODERATE HUBNESS (retrieval_ann_5): The retrieval distribution is moderately right-skewed (Skewness: 4.5). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.40)."
+    ]
+  },
+  "executive_summary": [
+    "STAGE-1 -> STAGE-2 FUNNEL (@100 -> @20): ANN Recall@100=10.75%. ANN@20 retains 29.1% (3.12%), while Stage-2 Ranker@20 captures 52.9% (5.68%), delivering +82.0% Recall@20, +94.5% NDCG@20 (0.0234 -> 0.0456), +97.4% MRR@20 (0.0478 -> 0.0943).",
+    "STAGE-2 -> STAGE-3 FUNNEL (@20 -> @5): Reranker@5 shifted NDCG@5 +59.8% (0.0414 -> 0.0662), MRR@5 +59.9% (0.0895 -> 0.1431), Recall@5 (2.60% -> 3.89%).",
+    "HIGH SPHERICAL STABILITY (Movie Candidate): R_bar=0.9997 (P10=0.9992, Median vMF kappa=54552.2), Mean Angle=1.2 deg (P90=1.8, MAD=0.3). 100.0% tight (R>=0.90), 0.0% polysemous (R<0.70).",
+    "HIGH SPHERICAL STABILITY (User Query): R_bar=0.9997 (P10=0.9995, Median vMF kappa=114995.2), Mean Angle=0.6 deg (P90=0.9, MAD=0.0). 100.0% tight (R>=0.90), 0.0% polysemous (R<0.70).",
+    "CROSS-MODALITY HYPERSPHERE GEOMETRY: Modality Centroid Gap ||u_bar - m_bar||_2 = 0.4122 | Mean User->Top1 Movie Cosine Sim = 0.8689 | Mean User->Top15 Movie Cosine Sim = 0.8254.",
+    "DATA SHIFT SUMMARY (Train -> Test EMD): Movie Tier P(X|Y=1)=0.0671 | User Tier P(X|Y=1)=0.0108 | P(X)=0.0809 | P(Y=1|X)=0.0115."
+  ],
+  "gatv2_spherical_fidelity": [
+    "HIGH SPHERICAL STABILITY (Movie Candidate): R_bar=0.9997 (P10=0.9992, Median vMF kappa=54552.2), Mean Angle=1.2 deg (P90=1.8, MAD=0.3). 100.0% tight (R>=0.90), 0.0% polysemous (R<0.70).",
+    "HIGH SPHERICAL STABILITY (User Query): R_bar=0.9997 (P10=0.9995, Median vMF kappa=114995.2), Mean Angle=0.6 deg (P90=0.9, MAD=0.0). 100.0% tight (R>=0.90), 0.0% polysemous (R<0.70)."
+  ],
+  "hypersphere_geometry": {
+    "gatv2": [
+      "MODERATE ITEM UNIFORMITY (gatv2): Items are adequately distributed (-2.16).",
+      "LOW MOVIE HUBNESS (gatv2): Intrinsic k-NN occurrence skewness is well-controlled (0.41, Anti-hubs: 0.1%, Max Hub: 53).",
+      "USER MANIFOLD COLLAPSE WARNING (gatv2): Global User Uniformity is high (-1.62). User query vectors are clumping into restricted islands on the hypersphere.",
+      "HEALTHY MULTI-INTEREST ALIGNMENT (gatv2): Average positive pair squared distance is 0.98 (Tier 0: 1.16, Tier 1: 0.97, Tier 2: 0.81)."
+    ],
+    "twotower": [
+      "HEALTHY ITEM DISPERSION (twotower): Global Item Uniformity is excellent (-2.83). Movies are well-distributed across the hypersphere.",
+      "LOW MOVIE HUBNESS (twotower): Intrinsic k-NN occurrence skewness is well-controlled (0.55, Anti-hubs: 0.1%, Max Hub: 54).",
+      "USER GEOMETRY HEALTHY (twotower): Global User Uniformity (-2.92), Power users (Tier 0: -2.89), and Light users (Tier 2: -2.90) are well-spread across the hypersphere.",
+      "WEAK ALIGNMENT WARNING (twotower): Average positive pair squared distance is 1.70 (Orthogonal/Random=2.0, Max=4.0). User embeddings struggle to align with held-out positives."
+    ]
+  },
+  "popularity_bias": {
+    "ranker_20": [
+      "NICHE EXPLORATION (ranker_20): The model actively suppresses popularity, surfacing items 38.1% less popular than organic consumption.",
+      "[NEUTRAL POPULARITY] (ranker_20): Model preserves user consumption habits (LogPop Ratio: 0.96x, Delta LogPop: -0.36; Retrieved: 7.74 vs Test GT: 8.10).",
+      "POWER USER PENALTY (ranker_20): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "ranker_5": [
+      "NICHE EXPLORATION (ranker_5): The model actively suppresses popularity, surfacing items 12.6% less popular than organic consumption.",
+      "[NEUTRAL POPULARITY] (ranker_5): Model preserves user consumption habits (LogPop Ratio: 1.05x, Delta LogPop: +0.43; Retrieved: 8.43 vs Test GT: 8.00)."
+    ],
+    "reranker_5": [
+      "NICHE EXPLORATION (reranker_5): The model actively suppresses popularity, surfacing items 18.8% less popular than organic consumption.",
+      "[NEUTRAL POPULARITY] (reranker_5): Model preserves user consumption habits (LogPop Ratio: 1.03x, Delta LogPop: +0.26; Retrieved: 8.27 vs Test GT: 8.00).",
+      "SUCCESSFUL PERSONALIZATION (reranker_5): The model leverages the rich histories of Power users (Tier 0) to surface less mainstream, personalized items compared to Light users (Tier 2)."
+    ],
+    "retrieval_ann_100": [
+      "NICHE EXPLORATION (retrieval_ann_100): The model actively suppresses popularity, surfacing items 70.0% less popular than organic consumption.",
+      "[AGGRESSIVE POPULARITY SUPPRESSION] (retrieval_ann_100): Model suppresses log-popularity to 0.61x (Delta LogPop: -3.18). Retrieved slates (LogPop: 4.91) push heavily into obscure items relative to held-out test positives (8.10).",
+      "POWER USER PENALTY (retrieval_ann_100): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "retrieval_ann_20": [
+      "NICHE EXPLORATION (retrieval_ann_20): The model actively suppresses popularity, surfacing items 64.9% less popular than organic consumption.",
+      "[LOG-Q TAIL EXPLORATION] (retrieval_ann_20): Retrieved top-20 slates reach deeper into torso/tail inventory (LogPop: 5.77, Ratio: 0.71x, Delta: -2.32) than held-out test positives (8.10), counteracting training popularity bias.",
+      "POWER USER PENALTY (retrieval_ann_20): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "retrieval_ann_5": [
+      "NICHE EXPLORATION (retrieval_ann_5): The model actively suppresses popularity, surfacing items 62.0% less popular than organic consumption.",
+      "[LOG-Q TAIL EXPLORATION] (retrieval_ann_5): Retrieved top-5 slates reach deeper into torso/tail inventory (LogPop: 6.27, Ratio: 0.78x, Delta: -1.74) than held-out test positives (8.00), counteracting training popularity bias.",
+      "POWER USER PENALTY (retrieval_ann_5): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ]
+  },
+  "rank_agreement_and_churn": [
+    "MODERATE CHURN (Ranker vs Retriever): Retains 24.8% of Retriever's top-20 items.",
+    "AGGRESSIVE RE-RANKING (Ranker vs Retriever): Surviving items are heavily re-ordered (Spearman rho=-0.07)."
+  ],
+  "reranker_diagnostics": [
+    "STAGE-3 SERVING TELEMETRY (smoothquant_w8a8, k=5): Evaluated 250 users (250 reranked, 0 cold-start Stage-2 fallbacks = 0.0%) in 1525.8s (6103.1 ms/query).",
+    "POSITIVE RERANKER LIFT (Reranked-Only Cohort): Qwen2.5 improved NDCG@5 by +0.0248 and MRR@5 by +0.0536 over Stage-2 (Win=12.4%, Loss=5.2%, NetWin=+7.2%)."
+  ],
+  "reranker_rank_agreement_and_churn": [
+    "MODERATE CHURN (Reranker vs Ranker): Retains 53.8% of Ranker's top-5 items.",
+    "MODERATE RE-RANKING (Reranker vs Ranker): Relative ordering shifts moderately (Spearman rho=0.39)."
+  ],
+  "stratified_metrics": {
+    "ranker_20": [
+      "STRONG RECALL LIFT: Global Recall@20 (5.7%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (2.44%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.09), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 7.1%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 5.2%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 6.93% vs Tier 2: 3.96%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.36%) compared to long-tail/niche items (Tier 2 NDCG: 0.66%)."
+    ],
+    "ranker_5": [
+      "STRONG RECALL LIFT: Global Recall@5 (2.6%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (3.28%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.09), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 5.5%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 2.0%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 7.71% vs Tier 2: 4.22%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 4.23%) compared to long-tail/niche items (Tier 2 NDCG: 0.00%)."
+    ],
+    "reranker_5": [
+      "STRONG RECALL LIFT: Global Recall@5 (3.9%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (4.72%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.14), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 5.5%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 1.9%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 9.39% vs Tier 2: 5.02%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 6.34%) compared to long-tail/niche items (Tier 2 NDCG: 1.13%)."
+    ],
+    "retrieval_ann_100": [
+      "STRONG RECALL LIFT: Global Recall@100 (10.7%) heavily outperforms the random expected baseline (2.6%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@100 (0.94%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@100 is heavily degraded (0.05), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 12.1%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 9.6%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 6.26% vs Tier 2: 3.62%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "BALANCED ITEM TIER RANKING: NDCG performance remains consistent across movie tiers (Head Tier 0: 3.29%, Tail Tier 2: 2.34%), indicating stable retrieval across popular and long-tail catalogs."
+    ],
+    "retrieval_ann_20": [
+      "STRONG RECALL LIFT: Global Recall@20 (3.1%) heavily outperforms the random expected baseline (0.5%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@20 (1.36%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@20 is heavily degraded (0.05), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 3.2%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 2.9%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 3.57% vs Tier 2: 1.57%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "BALANCED ITEM TIER RANKING: NDCG performance remains consistent across movie tiers (Head Tier 0: 1.54%, Tail Tier 2: 1.10%), indicating stable retrieval across popular and long-tail catalogs."
+    ],
+    "retrieval_ann_5": [
+      "STRONG RECALL LIFT: Global Recall@5 (1.4%) heavily outperforms the random expected baseline (0.1%). The candidate generator is extracting meaningful semantic signal.",
+      "STRONG PRECISION LIFT: Global Precision@5 (1.76%) heavily outperforms the random expected precision (0.24%), indicating high density of relevant items in the retrieved slates.",
+      "SLOW SURFACING WARNING: Global MRR@5 is heavily degraded (0.04), indicating users must scroll significantly to find the first relevant item.",
+      "STRONG LIGHT-USER GENERALIZATION: Light/niche users (Tier 2 Recall: 2.1%) achieve recall comparable to or exceeding power users (Tier 0 Recall: 0.4%).",
+      "HEALTHY RANKING STRATIFICATION: NDCG is higher for power users (Tier 0: 2.52% vs Tier 2: 1.33%). The model not only retrieves the right items for power users but places them higher in the slate.",
+      "POPULARITY BIAS DETECTED: Ranking quality heavily favors head/popular movies (Tier 0 NDCG: 1.18%) compared to long-tail/niche items (Tier 2 NDCG: 0.00%)."
+    ]
+  }
+}

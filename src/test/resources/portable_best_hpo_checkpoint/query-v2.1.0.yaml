@@ -1,0 +1,32 @@
+name: "qwen listwise reranker query prompt (per-candidate readout)"
+version: "2.1.0"
+author: "Nichole"
+created_at: "2026-12-07"
+
+model_config:
+  model: "Qwen/Qwen2.5-0.5B-Instruct"
+  top_k: 5
+  max_history_items: 10
+  safety_margin_tokens: 16
+  worst_case_title: "Everything You Always Wanted to Know About Sex * But Were Afraid to Ask (1972)"
+  worst_case_genres: "Action, Adventure, Animation, Children's, Comedy, Sci-Fi"
+  worst_case_recency: "12mo ago"
+
+system_template: |
+  Score candidate movies [{{ first_label }}]-[{{ last_label }}] by relevance to the user's watch history and preferences.
+
+template: |
+  <|im_start|>system
+  {{ system_prompt }}<|im_end|>
+  <|im_start|>user
+  Query Time: {{ query_time }}
+  {{ user_emb }}
+  User Watch History:
+  {{ history_block }}
+  Candidates:
+  {{ candidates_block }}
+  <|im_end|>
+  <|im_start|>assistant
+
+completion_template: "{{ ranked_labels }}<|im_end|>"
+eval_dataset_id: ""

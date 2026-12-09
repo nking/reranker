@@ -7,7 +7,7 @@ The listwise metrics should improve above ranker metrics.
 This is stage 3 of the recommender system.
    stage 1 was bi-encoder as TwoTowerDNN, the ANN
    stage 2 was cross-encoder via Ranker w/ GATv2
-   stage 3 is richer cross-encoder using pretrained LLM.
+   stage 3 is a richer cross-encoder using pretrained LLM.
 
 Previously used for this reranker was the pretrained LLM:
    castorini/LiT5-Distill-base-v2
@@ -16,8 +16,8 @@ In this latest refactoring 1 year later, the pretrained LLM:
    Qwen/Qwen2.5-0.5B-Instruct
 
 Requirements:
-   - better listwise ranking metrics than the ranker
-     - add details...
+   - better listwise ranking metrics than the ranker:
+     expecting lifts > 0.1 in NDCG, Recall, Precision, and MRR including stratified metrics
    - ability to accept as part of the input, the enriched embeddings created
      by the GraphRanker cross-encoder.  These embeddings hold
      information derived from features such as the hour_of_day and
@@ -27,9 +27,19 @@ Requirements:
    - output is ranks or scores of the candidates.
    - ability to train on cpu or gpu
    - ability to run inference on cpu or gpu
+   - efficient training:
+      - keeping the context (prompt) compact but full of rich features.
+         The runtime complexity is O(S^2) where S is prompt sequence length due to the
+         decoder's self-attention.
+      - QLora to retrain only the adapter weights, not the entire pretrained model.
+   - efficient inference:
+      - use quantization.
+         Following lectures from Song Han MIT lab and Gemini impl
+          https://www.youtube.com/playlist?list=PL80kAHvQbh-pT4lCkDT53zT8DKmhE0idB
+          Google. (2026). Gemini (mid to late 2026 versions) [Large language model]. https://gemini.google.com/app
    - low latency inference
      - the final SFT trained model should be relatively small and fast
-       - add details
+       - the SFT training
      - low latency inference serving:
        this component might be outlined and not implemented...best practices
        - low latency, fault tolerance, availability, monitoring

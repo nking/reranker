@@ -1,0 +1,19 @@
+{
+  "automated_conclusions": [
+    "HEALTHY EXPRESSIVITY (ranker_contextual_k_20): Mean contextual similarity is 0.68. GATv2 layers preserve geometric breadth between users and candidates."
+  ],
+  "metrics": {
+    "ctx_exposure_mean_anisotropy_ranker_contextual_k_20": 0.6870544511886048,
+    "ctx_exposure_mean_anisotropy_user_tier_0_ranker_contextual_k_20": 0.5769317871876632,
+    "ctx_exposure_mean_anisotropy_user_tier_1_ranker_contextual_k_20": 0.7061277548932748,
+    "ctx_exposure_mean_anisotropy_user_tier_2_ranker_contextual_k_20": 0.7459607251502944,
+    "ctx_exposure_mean_nk_ranker_contextual_k_20": 167.2332810047096,
+    "ctx_exposure_mean_nk_user_tier_0_ranker_contextual_k_20": 149.23902671755727,
+    "ctx_exposure_mean_nk_user_tier_1_ranker_contextual_k_20": 169.8858044674652,
+    "ctx_exposure_mean_nk_user_tier_2_ranker_contextual_k_20": 178.35354535974972,
+    "ctx_hubness_centroid_corr_ranker_contextual_k_20": 0.03281576749528019,
+    "ctx_hubness_max_nk_ranker_contextual_k_20": 527.0,
+    "ctx_hubness_mean_sim_ranker_contextual_k_20": 0.6820250610611545,
+    "ctx_hubness_skewness_ranker_contextual_k_20": 3.281591353990932
+  }
+}
