@@ -1,0 +1,93 @@
+MODERN ENCODER-ONLY (e.g., ModernBERT)             MODERN DECODER-ONLY (e.g., Llama / Gemma)
+  ──────────────────────────────────────             ─────────────────────────────────────────
+
+             [Input Tokens]                                       [Input Tokens]
+                   │                                                    │
+                   ▼                                                    ▼
+           [Token Embeddings]                                   [Token Embeddings]
+                   │                                                    │
+                   ▼ (RoPE in Q/K)                                      ▼ (RoPE in Q/K)
+  ┌──────────────────────────────────┐                 ┌──────────────────────────────────┐
+  │ Encoder Block × N (Pre-Norm)     │                 │ Decoder Block × N (Pre-Norm)     │
+  │                                  │                 │                                  │
+  │  x ─┬─────────────────────────┐  │                 │  x ─┬─────────────────────────┐  │
+  │     ▼                         │  │                 │     ▼                         │  │
+  │  [RMSNorm / LayerNorm]        │  │                 │  [RMSNorm]                    │  │
+  │     ▼                         │  │                 │     ▼                         │  │
+  │  [Bidirectional Attention]    │  │                 │  [Causal Self-Attention]      │  │
+  │   (Full Unmasked Matrix;      │  │                 │   (Lower-Triangular Mask;     │  │
+  │    No KV Cache)               │  │                 │    GQA / MQA + KV Cache)      │  │
+  │     ▼                         │  │                 │     ▼                         │  │
+  │    (+) ◀──────────────────────┘  │                 │    (+) ◀──────────────────────┘  │
+  │     ├──┬──────────────────────┐  │                 │     ├──┬──────────────────────┐  │
+  │     ▼  │                      │  │                 │     ▼  │                      │  │
+  │  [RMSNorm / LayerNorm]        │  │                 │  [RMSNorm]                    │  │
+  │     ▼                         │  │                 │     ▼                         │  │
+  │  [GeGLU / SwiGLU MLP]         │  │                 │  [SwiGLU / GeGLU MLP]         │  │
+  │     ▼                         │  │                 │     ▼                         │  │
+  │    (+) ◀──────────────────────┘  │                 │    (+) ◀──────────────────────┘  │
+  └─────┼────────────────────────────┘                 └─────┼────────────────────────────┘
+        │                                                    │
+        ▼                                                    ▼
+  [Final Norm]                                         [Final RMSNorm]
+        │                                                    │
+        ▼                                                    ▼
+  [Pooling / Task Head]                                [LM Head Projection]
+   • Mean / [CLS] Pooling ──▶ Embeddings                • Vocab Logits [B, T, V]
+   • Token Classifier     ──▶ NER / Tagging             • Softmax / Sampling ──▶ Next Token
+
+==================================================================================================================
+
+QWEN2.5-0.5B-INSTRUCT (Base Decoder)        STAGE-3 QWEN-RERANKER (Listwise)
+────────────────────────────────────────    ──────────────────────────────────────────────────────────────────────
+          [Input Tokens: B, T]                    [Input Tokens: B, S]              [ranker_embs: B, 21, 24]
+                   │                          (S≤1024; 21 <|vision_pad|> slots)                 │
+                   │                                       │                                    ▼
+                   ▼                                       ▼                      [RankerEmbeddingProjector FP32]
+     [Token Embeddings: 151,936×896]         [Token Embeddings: 151,936×896]        97-D interact → 256 → 896
+       (Tied with LM Head weights)            (FP16 in W4A16; FP32 in train)                    │
+                   │                                       │                     ┌──────────────┴─────────┐
+                   │                                       ▼                     ▼ (scatter 21 slots)     │
+                   │                         [Inject Projected Embs into <|vision_pad|>]                  │
+                   │                          (cumsum/gather/where + emb_dropout in train)                │
+                   │                                       │                                              │
+                   ▼ (RoPE θ=1e6 in Q/K)                   ▼ (RoPE θ=1e6 in Q/K)                          │
+┌──────────────────────────────────────┐    ┌──────────────────────────────────────┐                      │
+│ Qwen2 Block × 24  (Pre-Norm, H=896)  │    │ Qwen2 Block × 24  (Pre-Norm, H=896)  │                      │
+│                                      │    │ • Train: NF4 + LoRA r=16 (7 linears) │                      │
+│                                      │    │ • W4A16: L1..22 4-bit; L0,L23 FP16   │                      │
+│  x ─┬─────────────────────────────┐  │    │  x ─┬─────────────────────────────┐  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│  [RMSNorm]                        │  │    │  [RMSNorm (FP32)]                 │  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│  [Causal GQA Self-Attention]      │  │    │  [Causal GQA Self-Attention]      │  │   (Collaborative     │
+│   (14 Q / 2 KV heads, d_k=64;     │  │    │   (14 Q / 2 KV, d_k=64, QKV bias; │  │    Skip Branch)      │
+│    QKV biases + KV Cache)         │  │    │    NO KV Cache — 1 Prefill Pass)  │  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│    (+) ◀──────────────────────────┘  │    │    (+) ◀──────────────────────────┘  │                      │
+│     ├─────────────────────────────┐  │    │     ├─────────────────────────────┐  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│  [RMSNorm]                        │  │    │  [RMSNorm (FP32)]                 │  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│  [SwiGLU MLP (d_ffn = 4,864)]     │  │    │  [SwiGLU MLP (d_ffn = 4,864)]     │  │                      │
+│   (gate_proj, up_proj, down_proj) │  │    │   (gate_proj, up_proj, down_proj) │  │                      │
+│     ▼                             │  │    │     ▼                             │  │                      │
+│    (+) ◀──────────────────────────┘  │    │    (+) ◀──────────────────────────┘  │                      │
+└─────┼────────────────────────────────┘    └─────┼────────────────────────────────┘                      │
+      │                                           │                                                       │
+      ▼                                           ▼                                                       ▼
+[Final RMSNorm]                             [Final RMSNorm (FP32)]                          [DeepSets collab_head]
+      │                                           │                                          [h_i, h_i-mean] → 1
+      ▼                                           ▼                                                       │
+[LM Head Projection (Tied Weights)]         [Gather 20 <|vision_pad|> States]                             │ s_collab
+• Linear(896 → 151,936) → [B, T, V]          slots 1..20 → [B, 20, 896] (No lm_head!)                     ▼ [B, 20]
+• Softmax / Sampling ──▶ Next Token               │                                                    (* g(t))
+  (Autoregressive decode loop)                    ▼                                               (g=1.0 eval/inf)
+                                            [Per-Cand DeepSets Readout Head (FP32)]                       │
+                                             LN(896)→256→SiLU→[z_i, z_i-mean]→1 + slot_bias               │
+                                                  │ s_llm [B, 20]                                         │
+                                                  ▼                                                       │
+                                                 (+) ◀────────────────────────────────────────────────────┘
+                                                  │ s_combined [B, 20]
+                                                  ▼
+                                            [LogSoftmax (FP32)] ──▶ candidate_log_probs [B, 20]  (0 output tokens)
