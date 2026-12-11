@@ -129,7 +129,7 @@ Qwen-Reranker (Stage-3 Listwise, no lm_head):
  can be SFT trained to almost any encoder task by placing the readout of
  tokens after the context they need to attend or altentantively, unmask the
  causal attention during adaptation but the later requires some additional
- steps to adapt the to future represeantation that the LLM was not trained for.
+ steps to adapt the to future representation that the LLM was not trained for.
 
  The major foundation model makers produce pretrained causal decoder LLMs
  instead of encoder LLMs primarily because:
@@ -142,7 +142,7 @@ Qwen-Reranker (Stage-3 Listwise, no lm_head):
         while the pretrained encoder is essentially only
         capable of embeddings, classification, and reranking
      • the pretrained encoders are not typically distilled to smaller models like
-       the pretrained decoders are, only the pretrained encoder task models are.
+       the pretrained decoders are.
        • No frontier bidirectional 100B-parameter encoder teacher exists
      • major inference serving stack engines (vLLM, TensorRT-LLM, llama.cpp,
         ONNX Runtime GenAI)
