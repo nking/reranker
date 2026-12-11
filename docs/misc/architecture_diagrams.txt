@@ -91,3 +91,59 @@ QWEN2.5-0.5B-INSTRUCT (Base Decoder)        STAGE-3 QWEN-RERANKER (Listwise)
                                                   │ s_combined [B, 20]
                                                   ▼
                                             [LogSoftmax (FP32)] ──▶ candidate_log_probs [B, 20]  (0 output tokens)
+
+
+=============================================================
+
+Dimensions:
+  B = batch size
+  T = prompt sequence length (tokens)
+  H = hidden size (768 in ModernBERT-base; 896 in Qwen2.5-0.5B)
+  V = vocabulary size (50,368 in ModernBERT; 151,936 in Qwen2.5-0.5B)
+  C = number of output classes (1 for pointwise reranker; >1 for multi-class/NER)
+  K = number of candidates per slate (20 in Qwen-Reranker)
+
+Encoder-Only (e.g., ModernBERT):
+  Final Norm (LayerNorm / RMSNorm)   (B, T, H)
+  ├─ Pretraining MLM Head (dropped)  (B, T, V)  or  (N_masked, V)
+  ├─ Mean / [CLS] Pooling            (B, H)
+  ├─ Sequence Classifier / Pointwise (B, C)
+  └─ Token Classifier (NER/Tagging)  (B, T, C)
+
+Decoder-Only (e.g., Qwen2.5-0.5B Base):
+  Final RMSNorm                      (B, T, H)
+  └─ LM Head Projection              (B, T, V)
+
+Qwen-Reranker (Stage-3 Listwise, no lm_head):
+  Final RMSNorm                      (B, T, H)        # (B, T, 896)
+  └─ Gather-20 (<|vision_pad|> 1..20)(B, K, H)        # (B, 20, 896)
+     └─ DeepSets Readout Head:
+          LN(896) -> Linear -> SiLU  (B, K, 256)
+          concat([z_i, z_i-mean(z)]) (B, K, 512)
+          Linear(512, 1) + slot_bias (B, K)           # -> s_llm
+  Parallel Collab Skip (collab_head) (B, K)           # -> s_collab
+  Fusion: s_llm + g(t) * s_collab    (B, K)           # -> s_combined
+  LogSoftmax (dim=-1)                (B, K)           # -> candidate_log_probs
+
+ A SOTA pretrained small decoder like Qwen/Qwen2.5-0.5B Causal Instruct
+ can be SFT trained to almost any encoder task by placing the readout of
+ tokens after the context they need to attend or altentantively, unmask the
+ causal attention during adaptation but the later requires some additional
+ steps to adapt the to future represeantation that the LLM was not trained for.
+
+ The major foundation model makers produce pretrained causal decoder LLMs
+ instead of encoder LLMs primarily because:
+     • the causal decoder trains on 100% of the tokens which is a stronger
+        signal in the loss than the encoder's 15-30% of tokens,
+        hence strong gradient and update signals for decoder-only.
+     • the pretrained decoder LLM is useful for many many downstream tasks
+        (on-device chat, speculative decoding draft models, synthetic data filtering)
+        including post-training for any task that an encoder can do,
+        while the pretrained encoder is essentially only
+        capable of embeddings, classification, and reranking
+     • the pretrained encoders are not typically distilled to smaller models like
+       the pretrained decoders are, only the pretrained encoder task models are.
+       • No frontier bidirectional 100B-parameter encoder teacher exists
+     • major inference serving stack engines (vLLM, TensorRT-LLM, llama.cpp,
+        ONNX Runtime GenAI)
+        are heavily optimized around causal GQA + RoPE + SwiGLU decoder blocks
