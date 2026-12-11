@@ -1,4 +1,4 @@
-- model improvement:
+- consider model improvement:
   can add full bi-directional pairwise interaction before
   LogSoftmax by changing the 1-layer Deepsets MLP ([z_i, z_i - mean(z)])
   used at the readout head, with a tiny 1 or 2 layer
@@ -6,7 +6,7 @@
   the 20 (num_candidate) states. 
   - the added time of 20 x 20 attention would be small, < 02 ms.
 
-- cold start users:
+- consider cold start users in qwen-ranker:
   consider adding a flag to the prompt formatter to allow it to
   not skip the zero-history users (=cold start users) during inference
   and to instead use None for the watch history while maintaining the
