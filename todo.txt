@@ -1,8 +1,26 @@
--- if need to reduce training time,
-   consider pre-tokenizing the data
-   and loading that instead.
-   - realtime inference would still need to tokenize
-     the data dynamically
+- model improvement:
+  can add full bi-directional pairwise interaction before
+  LogSoftmax by changing the 1-layer Deepsets MLP ([z_i, z_i - mean(z)])
+  used at the readout head, with a tiny 1 or 2 layer
+  bidirectional ListTransformer (no positional encodings, d=256) over 
+  the 20 (num_candidate) states. 
+  - the added time of 20 x 20 attention would be small, < 02 ms.
 
--- low priority: 
-   consider exploring ordinal regression w/ sequence-to-sequence
+- cold start users:
+  consider adding a flag to the prompt formatter to allow it to
+  not skip the zero-history users (=cold start users) during inference
+  and to instead use None for the watch history while maintaining the
+  rest of the prompt for the cold start user.
+  - for good collaboarative user-item matching, the ranker Stage 2
+    embeddings (user_repr) for the cold start users should contain
+    user features aside from the ID which might be OOV.
+    The ranker user_repr do contain user features from Stage1 transformed
+    in Stage 2.  Then collab_head will have inductive collaborative 
+    user–item matching.
+  - in post_training_analysis.rs, would want to keep the analysis of cold
+    start users as both the Stage 2 ranker scores and as the results
+    from Stage 3 watch_history: None scores to see whether the OOV user_id
+    worsens the final score.
+  - could consider including the cold start users and watch history None 
+    in the training too to improve the collaborative replationships for them.
+  
